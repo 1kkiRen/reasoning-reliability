@@ -7,6 +7,7 @@
 Настройка `conda` описана [здесь](https://www.anaconda.com/docs/getting-started/miniconda/install#linux-2)
 
 ```bash
+pip install ./lm-polygraph
 pip install -r requirements.txt
 ```
 
