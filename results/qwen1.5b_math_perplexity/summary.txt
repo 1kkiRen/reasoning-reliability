@@ -1,0 +1,15 @@
+============================================================
+EXPERIMENT SUMMARY
+============================================================
+
+Model: Qwen/Qwen2.5-Math-1.5B-Instruct
+Dataset: math_500
+Estimator: perplexity (lm_polygraph)
+Confidence Level: seq
+Number of Samples: 500
+
+Accuracy: 1.0000
+Average Confidence: 0.8580
+ECE (Expected Calibration Error): 0.1420
+
+Correct: 500/500

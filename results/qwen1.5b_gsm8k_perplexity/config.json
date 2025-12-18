@@ -1,0 +1,33 @@
+{
+  "model": {
+    "name": "Qwen/Qwen2.5-Math-1.5B-Instruct",
+    "base_url": "http://0.0.0.0:5042/v1",
+    "api_key": "token-abc123",
+    "supports_logprobs": true,
+    "max_tokens": 512,
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "use_chat": false
+  },
+  "dataset": {
+    "name": "gsm8k",
+    "hf_path": "openai/gsm8k",
+    "hf_config": "main",
+    "split": "test",
+    "question_col": "question",
+    "answer_col": "answer",
+    "answer_extractor": "gsm8k"
+  },
+  "prompt": {
+    "template": "You are an expert mathematitian. Solve the following math problem step by step. Conclude the answer by putting your final answer within \\boxed\\.\n\nProblem: {question}",
+    "name": "qwen_math"
+  },
+  "confidence_level": "seq",
+  "n_samples": null,
+  "output_dir": "results",
+  "experiment_name": "qwen1.5b_gsm8k_perplexity",
+  "estimator": {
+    "name": "perplexity",
+    "use_lm_polygraph": true
+  }
+}
