@@ -40,26 +40,24 @@ logprobs are not produced by this repo by default.
 ### `testing-runner.ipynb`
 - Kaggle notebook version of the runner code.
 - Installs `vllm==0.6.6.post1` and warns to restart the kernel after install.
-- Runs `gsm8k` and `math500` with a small limit by calling `run()` directly.
 
 ## Metrics
 
 ### `compute_metrics.py`
-Computes Accuracy, ECE@{5,10,15}, Brier, T-ECE, and WT-T-ECE from JSONL results:
+Computes Accuracy, ECE@{5,10,15}, Brier, T-ECE, and WT-T-ECE from Parquet or JSONL results:
 
 ```bash
 python compute_metrics.py --files results/gsm8k.jsonl results/math500.jsonl
 ```
 
-Expected JSONL fields per record:
+Expected fields per record (Parquet or JSONL):
 - `dataset`, `model_name`, `gold_answer`, `gold_solution`, `final_answer`
 - `model_generated_text`
 - `steps` with `chosen_prob` and `chosen_token_id` per step
 - Optional `topk` per step for WT-T-ECE
 
-Note: the current `results/` outputs are Parquet (from `runner-kaggle.py`), so
-`compute_metrics.py` cannot read them directly. Convert Parquet to JSONL with the
-schema above, or generate JSONL in a separate pipeline.
+Note: current `results/` outputs are Parquet (from `runner-kaggle.py`), and
+`compute_metrics.py` can read them directly.
 
 Token-level metrics require a HuggingFace tokenizer; by default the script loads
 `Qwen/Qwen2.5-Math-1.5B-Instruct` via `transformers`.
