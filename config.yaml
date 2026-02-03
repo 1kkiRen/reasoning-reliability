@@ -1,0 +1,14 @@
+defaults:
+  - model: qwen2_5_math_1_5b
+  - server: vllm_local
+  - prompt: qwen_math
+  - runtime: default
+  - dataset: gsm8k
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false

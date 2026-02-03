@@ -1,0 +1,4 @@
+base_url: "http://0.0.0.0:5042/v1"
+api_key: "token-abc123"
+supports_logprobs: true
+use_chat: false

@@ -1,0 +1,21 @@
+name: calibration-models
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+dependencies:
+  - python=3.12.12
+  - pip
+  - numpy
+  - pandas
+  - pyarrow
+  - requests
+  - datasets
+  - hydra-core
+  - omegaconf
+  - tqdm
+  - seaborn
+  - transformers
+  - pytorch
+  - pip:
+      - vllm==0.6.6.post1

@@ -1,0 +1,6 @@
+name: "math500"
+hf_path: "HuggingFaceH4/MATH-500"
+split: "test"
+question_col: "problem"
+answer_col: "answer"
+solution_col: "solution"

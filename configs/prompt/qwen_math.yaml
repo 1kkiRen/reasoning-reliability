@@ -1,0 +1,2 @@
+name: "qwen_math"
+template: "You are an expert mathematitian. Solve the following math problem step by step. Conclude the answer by putting your final answer within \\boxed\\.\n\nProblem: {question}"

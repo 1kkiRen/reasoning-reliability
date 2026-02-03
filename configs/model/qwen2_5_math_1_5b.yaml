@@ -1,0 +1,9 @@
+name: "Qwen/Qwen2.5-Math-1.5B-Instruct"
+max_tokens: 512
+temperature: 0.6
+top_p: 0.95
+logprobs: true
+top_logprobs: -1
+do_sample: false
+return_token_ids: true
+return_token_as_token_ids: true

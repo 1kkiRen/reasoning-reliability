@@ -1,2 +1,14 @@
-__pycache__
-*.pyc
+__pycache__/
+*.py[cod]
+*.pyd
+.ipynb_checkpoints/
+.pytest_cache/
+
+.env
+.venv/
+venv/
+env/
+
+results/old/
+
+*.log

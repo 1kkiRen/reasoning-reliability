@@ -1,0 +1,6 @@
+name: "gsm8k"
+hf_path: "openai/gsm8k"
+hf_config: "main"
+split: "test"
+question_col: "question"
+answer_col: "answer"
