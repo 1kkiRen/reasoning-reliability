@@ -1,4 +1,4 @@
-# Calibration Models
+﻿# Calibration Models
 
 Utilities for running math QA inference and computing calibration metrics, with
 token-level ECE variants. Outputs are stored in `results/` as Parquet by
@@ -39,6 +39,10 @@ python --version
 CUDA_VISIBLE_DEVICES=0,1 python runner-exp.py --dataset gsm8k --limit 10
 ```
 
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python runner-exp-transformers.py --dataset gsm8k --limit 10
+```
+
 When you're done:
 
 ```bash
@@ -67,6 +71,11 @@ per step (no full-vocab probabilities).
 - Capability of P100 is 6.0, but Triton for vLLM requires >=7.0, so can change enforce_eager
   `true` when capability is under 7.0. For others set it to false. 
   The model config enables `enforce_eager: true` for older GPUs (e.g. P100).
+
+### `runner-exp-transformers.py` (single file)
+- Transformers-based runner that mirrors the output format of `runner-exp.py`.
+- Uses `transformers` for inference and stores top-k probabilities per step.
+- Run with `python runner-exp-transformers.py --dataset gsm8k --limit 10`.
 
 ## Metrics
 

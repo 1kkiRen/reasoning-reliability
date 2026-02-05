@@ -333,9 +333,14 @@ def load_config(dataset_name: str) -> Dict[str, Any]:
 
 
 def run(cfg: Dict[str, Any]) -> Path:
+    dataset_cfg_dict = dict(cfg["dataset"])
+    model_overrides = dataset_cfg_dict.pop("model", None)
+    if model_overrides:
+        cfg["model"].update(model_overrides)
+
     tokenizer = AutoTokenizer.from_pretrained(cfg["model"]["name"], trust_remote_code=True)
     llm = build_llm(cfg)
-    dataset_cfg = DatasetConfig(**cfg["dataset"])
+    dataset_cfg = DatasetConfig(**dataset_cfg_dict)
 
     run_id = cfg["runtime"]["run_id"] or datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     output_dir = Path(cfg["runtime"]["output_dir"])
