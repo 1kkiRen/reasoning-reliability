@@ -1,0 +1,9 @@
+__pycache__/
+.git/
+.venv/
+results/
+confidence_plots/
+*.parquet
+*.jsonl
+*.ipynb
+.env

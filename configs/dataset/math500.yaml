@@ -4,3 +4,5 @@ split: "test"
 question_col: "problem"
 answer_col: "answer"
 solution_col: "solution"
+model:
+  max_tokens: 2048

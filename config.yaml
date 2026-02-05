@@ -3,10 +3,11 @@ defaults:
   - server: vllm_local
   - prompt: qwen_math
   - runtime: default
-  - dataset: gsm8k
   - _self_
 
 hydra:
+  searchpath:
+    - file:///${hydra:runtime.cwd}/configs
   run:
     dir: .
   output_subdir: null

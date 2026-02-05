@@ -20,67 +20,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from datasets import load_dataset
+from hydra import compose, initialize
+from omegaconf import OmegaConf
 from tqdm import tqdm
 from transformers import AutoTokenizer
 from vllm import LLM, SamplingParams
-
-
-CONFIG_DEFAULTS: Dict[str, Dict[str, Any]] = {
-    "model": {
-        "name": "Qwen/Qwen2.5-Math-1.5B-Instruct",
-        "max_tokens": 512,
-        "temperature": 0.6,
-        "top_p": 0.95,
-        "top_logprobs": 20,
-        "do_sample": False,
-        "return_token_ids": True,
-        "return_tokens_as_token_ids": True,
-        "dtype": "float16",
-        "max_model_len": 2048,
-        "gpu_memory_utilization": 0.90,
-    },
-    "server": {
-        "base_url": "http://0.0.0.0:5042/v1",
-        "api_key": "token-abc123",
-        "supports_logprobs": True,
-        "use_chat": False,
-    },
-    "prompt": {
-        "name": "qwen_math",
-        "template": (
-            "You are an expert mathematitian. Solve the following math problem step by step. "
-            "Conclude the answer by putting your final answer within \\boxed\\.\n\n"
-            "Problem: {question}"
-        ),
-    },
-    "runtime": {
-        "output_dir": "results",
-        "experiment_name": None,
-        "seed": 42,
-        "run_id": None,
-        "limit": None,
-    },
-    "datasets": {
-        "gsm8k": {
-            "name": "gsm8k",
-            "hf_path": "openai/gsm8k",
-            "hf_config": "main",
-            "split": "test",
-            "question_col": "question",
-            "answer_col": "answer",
-            "solution_col": None,
-        },
-        "math500": {
-            "name": "math500",
-            "hf_path": "HuggingFaceH4/MATH-500",
-            "hf_config": None,
-            "split": "test",
-            "question_col": "problem",
-            "answer_col": "answer",
-            "solution_col": "solution",
-        },
-    },
-}
 
 
 @dataclass
@@ -147,6 +91,7 @@ def build_llm(cfg: Dict[str, Any]) -> LLM:
         dtype=model_cfg.get("dtype", "float16"),
         max_model_len=model_cfg.get("max_model_len", 2048),
         gpu_memory_utilization=model_cfg.get("gpu_memory_utilization", 0.90),
+        tensor_parallel_size=model_cfg.get("tensor_parallel_size", 1),
     )
 
 
@@ -349,17 +294,13 @@ def load_rows(cfg: DatasetConfig, limit: Optional[int]):
     return dataset
 
 
-def build_config(dataset_name: str) -> Dict[str, Any]:
-    if dataset_name not in CONFIG_DEFAULTS["datasets"]:
-        raise ValueError(f"Unknown dataset '{dataset_name}'.")
-    cfg = {
-        "model": dict(CONFIG_DEFAULTS["model"]),
-        "server": dict(CONFIG_DEFAULTS["server"]),
-        "prompt": dict(CONFIG_DEFAULTS["prompt"]),
-        "runtime": dict(CONFIG_DEFAULTS["runtime"]),
-        "dataset": dict(CONFIG_DEFAULTS["datasets"][dataset_name]),
-    }
-    return cfg
+def load_config(dataset_name: str) -> Dict[str, Any]:
+    with initialize(version_base=None, config_path="."):
+        cfg = compose(
+            config_name="config",
+            overrides=[f"dataset={dataset_name}"],
+        )
+    return OmegaConf.to_container(cfg, resolve=True)
 
 
 def run(cfg: Dict[str, Any]) -> Path:
@@ -384,7 +325,6 @@ def run(cfg: Dict[str, Any]) -> Path:
         "top_p": cfg["model"]["top_p"],
         "top_logprobs": cfg["model"]["top_logprobs"],
         "max_tokens": cfg["model"]["max_tokens"],
-        "use_chat": cfg["server"]["use_chat"],
         "do_sample": cfg["model"]["do_sample"],
     }
 
@@ -446,43 +386,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dataset",
         type=str,
-        default="gsm8k",
-        choices=sorted(CONFIG_DEFAULTS["datasets"].keys()),
-        help="Dataset to run.",
+        required=True,
+        help="Dataset to run (e.g. gsm8k or math500).",
     )
     parser.add_argument("--limit", type=int, default=10, help="Limit dataset rows.")
     parser.add_argument("--max_tokens", type=int, default=None, help="Max tokens for inference.")
     parser.add_argument("--do_sample", type=str, default=None, help="Whether to sample (true/false).")
-    parser.add_argument("--base_url", type=str, default=None, help="vLLM base URL (unused).")
-    parser.add_argument("--api_key", type=str, default=None, help="API key for vLLM (unused).")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    cfg = build_config(args.dataset)
+    cfg = load_config(args.dataset)
     if args.limit is not None:
         cfg["runtime"]["limit"] = args.limit
     if args.max_tokens is not None:
         cfg["model"]["max_tokens"] = args.max_tokens
     if args.do_sample is not None:
         cfg["model"]["do_sample"] = args.do_sample.lower() == "true"
-    if args.base_url is not None:
-        cfg["server"]["base_url"] = args.base_url
-    if args.api_key is not None:
-        cfg["server"]["api_key"] = args.api_key
 
     output_path = run(cfg)
     print(f"Saved: {output_path}")
 
-'''
 if __name__ == "__main__":
     main()
-'''
-#cfg = build_config("gsm8k")
-#cfg["runtime"]["limit"] = 10
-#run(cfg)
-
-#cfg = build_config("math500")
-#cfg["runtime"]["limit"] = 10
-#run(cfg)

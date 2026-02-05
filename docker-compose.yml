@@ -1,0 +1,14 @@
+version: "2.2"
+
+services:
+  app:
+    build: .
+    image: calibration-models:latest
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    stdin_open: true
+    tty: true
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=0,1
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility

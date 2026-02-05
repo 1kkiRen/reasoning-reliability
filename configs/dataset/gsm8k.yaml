@@ -4,3 +4,5 @@ hf_config: "main"
 split: "test"
 question_col: "question"
 answer_col: "answer"
+model:
+  max_tokens: 512

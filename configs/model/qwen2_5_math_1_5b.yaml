@@ -2,8 +2,9 @@ name: "Qwen/Qwen2.5-Math-1.5B-Instruct"
 max_tokens: 512
 temperature: 0.6
 top_p: 0.95
-logprobs: true
-top_logprobs: -1
+top_logprobs: 20
 do_sample: false
-return_token_ids: true
-return_token_as_token_ids: true
+dtype: "bfloat16"
+max_model_len: 2048
+gpu_memory_utilization: 0.90
+tensor_parallel_size: 2
