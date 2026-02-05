@@ -4,7 +4,7 @@ temperature: 0.6
 top_p: 0.95
 top_logprobs: 20
 do_sample: false
-dtype: "bfloat16"
-max_model_len: 2048
+dtype: "float16"
 gpu_memory_utilization: 0.90
 tensor_parallel_size: 2
+enforce_eager: false

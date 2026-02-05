@@ -7,7 +7,7 @@ defaults:
 
 hydra:
   searchpath:
-    - file:///${hydra:runtime.cwd}/configs
+    - file://./configs
   run:
     dir: .
   output_subdir: null

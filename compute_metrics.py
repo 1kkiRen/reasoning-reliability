@@ -213,7 +213,7 @@ class MetricsAccumulator:
             self.token_ece.add(tconf, tcorr)
             self.token_positions += 1
 
-            # Weighted token-level ECE uses saved top-k probabilities or full vocab probs if available.
+            # Weighted token-level ECE uses saved top-k probabilities.
             topk = st.get("topk")
             if topk:
                 for entry in topk:
@@ -228,36 +228,6 @@ class MetricsAccumulator:
                     bcorr = 1.0 if token_id == int(gold_solution_token_ids[idx]) else 0.0
                     b = min(int(prob * self.token_ece.num_bins), self.token_ece.num_bins - 1)
                     self.wtoken_bin_sums[b] += prob * (bcorr - prob)
-            else:
-                # Fall back to full probability vectors if present (e.g., Parquet outputs).
-                probs = st.get("probs")
-                if probs is None:
-                    continue
-                try:
-                    prob_arr = np.asarray(probs, dtype=float)
-                except Exception:
-                    continue
-                if prob_arr.ndim != 1 or prob_arr.size == 0:
-                    continue
-                mask = prob_arr > 0.0
-                if not np.any(mask):
-                    continue
-                token_ids = np.nonzero(mask)[0]
-                token_probs = prob_arr[mask]
-                token_probs = np.clip(token_probs, 0.0, 1.0)
-                gold_id = int(gold_solution_token_ids[idx])
-                bcorr = (token_ids == gold_id).astype(float)
-                bins = np.minimum(
-                    (token_probs * self.token_ece.num_bins).astype(int),
-                    self.token_ece.num_bins - 1,
-                )
-                contrib = token_probs * (bcorr - token_probs)
-                bin_sums = np.bincount(
-                    bins,
-                    weights=contrib,
-                    minlength=self.token_ece.num_bins,
-                )
-                self.wtoken_bin_sums[: len(bin_sums)] += bin_sums
 
     def compute(self) -> Dict[str, float]:
         if self.example_count == 0:

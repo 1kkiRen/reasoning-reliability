@@ -89,9 +89,9 @@ def build_llm(cfg: Dict[str, Any]) -> LLM:
     return LLM(
         model=model_cfg["name"],
         dtype=model_cfg.get("dtype", "float16"),
-        max_model_len=model_cfg.get("max_model_len", 2048),
         gpu_memory_utilization=model_cfg.get("gpu_memory_utilization", 0.90),
         tensor_parallel_size=model_cfg.get("tensor_parallel_size", 1),
+        enforce_eager=bool(model_cfg.get("enforce_eager", True)),
     )
 
 
@@ -132,22 +132,24 @@ def generate_with_vllm(
     for idx, token_id in enumerate(token_ids):
         step_logprobs = logprobs[idx] if idx < len(logprobs) else None
         if logits is not None and idx < len(logits):
-            logprob_vector = logits[idx]
-            top_logprobs = logprob_vector
+            top_logprobs = None
+            step_logits = logits[idx]
         elif step_logprobs is None:
             top_logprobs = None
+            step_logits = None
         else:
             top_logprobs = {
                 int(tok_id): float(lp.logprob)
                 for tok_id, lp in step_logprobs.items()
             }
+            step_logits = None
         steps.append(
             {
                 "token": tokenizer.convert_ids_to_tokens(int(token_id)),
                 "token_id": int(token_id),
                 "logprob": None,
                 "top_logprobs": top_logprobs,
-                "logprob_vector": top_logprobs if logits is not None else None,
+                "logits": step_logits,
             }
         )
 
@@ -206,57 +208,84 @@ def _ids_and_logprobs_from_mapping(
     return ids, vals
 
 
-def _ids_and_logprobs_from_list(
-    entries: Iterable[Dict[str, Any]], tokenizer: Any
-) -> Tuple[List[int], List[float]]:
-    ids: List[int] = []
-    vals: List[float] = []
-    for entry in entries:
-        token_id = entry.get("token_id")
-        token_id = resolve_token_id(tokenizer, str(entry.get("token", "")), token_id)
-        ids.append(token_id)
-        vals.append(float(entry.get("logprob", 0.0)))
-    return ids, vals
+
+def _topk_from_logits(
+    logits: torch.Tensor,
+    tokenizer: Any,
+    top_k: int,
+) -> Tuple[List[Dict[str, Any]], float]:
+    if logits.ndim != 1:
+        logits = logits.view(-1)
+    k = max(1, min(int(top_k), logits.numel()))
+    values, indices = torch.topk(logits, k)
+    logsumexp = torch.logsumexp(logits, dim=0)
+    probs = torch.exp(values - logsumexp)
+    topk: List[Dict[str, Any]] = []
+    for prob, token_id in zip(probs.tolist(), indices.tolist()):
+        try:
+            token = tokenizer.convert_ids_to_tokens(int(token_id))
+        except Exception:
+            token = str(token_id)
+        topk.append(
+            {
+                "token_id": int(token_id),
+                "token": token,
+                "prob": float(prob),
+            }
+        )
+    return topk, float(logsumexp.item())
 
 
-def build_logprob_vector(source: Any, tokenizer: Any) -> Tuple[torch.Tensor, bool]:
-    vocab_size = len(tokenizer)
-    if isinstance(source, (list, tuple)) and source and isinstance(source[0], (float, int)):
-        tensor = torch.tensor(source, dtype=torch.float32)
-        if tensor.numel() != vocab_size:
-            raise ValueError(
-                f"Expected {vocab_size} logprobs but got {tensor.numel()}."
-            )
-        return tensor, True
-    if isinstance(source, dict):
-        ids, vals = _ids_and_logprobs_from_mapping(source, tokenizer)
-    elif isinstance(source, list):
-        ids, vals = _ids_and_logprobs_from_list(source, tokenizer)
-    else:
-        raise ValueError("Unsupported logprobs format; expected list or dict.")
+def _topk_from_logprobs(
+    logprobs: Dict[Any, Any],
+    tokenizer: Any,
+    top_k: int,
+) -> List[Dict[str, Any]]:
+    ids, vals = _ids_and_logprobs_from_mapping(logprobs, tokenizer)
+    pairs = sorted(zip(ids, vals), key=lambda kv: kv[1], reverse=True)
+    topk: List[Dict[str, Any]] = []
+    for token_id, logprob in pairs[: max(1, int(top_k))]:
+        try:
+            token = tokenizer.convert_ids_to_tokens(int(token_id))
+        except Exception:
+            token = str(token_id)
+        topk.append(
+            {
+                "token_id": int(token_id),
+                "token": token,
+                "prob": float(torch.exp(torch.tensor(logprob, dtype=torch.float32)).item()),
+            }
+        )
+    return topk
 
-    is_full = len(ids) == vocab_size
-    logprob_vec = torch.full((vocab_size,), float("-inf"), dtype=torch.float32)
-    idx_tensor = torch.tensor(ids, dtype=torch.long)
-    val_tensor = torch.tensor(vals, dtype=torch.float32)
-    logprob_vec.index_copy_(0, idx_tensor, val_tensor)
-    return logprob_vec, is_full
 
-
-def build_step_records(step_items: List[Dict[str, Any]], tokenizer: Any) -> List[Dict[str, Any]]:
+def build_step_records(
+    step_items: List[Dict[str, Any]],
+    tokenizer: Any,
+    top_k: int,
+) -> List[Dict[str, Any]]:
     step_records: List[Dict[str, Any]] = []
     for step_idx, step in enumerate(step_items):
         token_str = str(step.get("token", "") or "")
         chosen_id = resolve_token_id(tokenizer, token_str, step.get("token_id"))
-        logprob_source = step.get("logprob_vector") or step.get("top_logprobs")
-        if logprob_source is None:
-            raise ValueError("Missing full logprobs for step; check config.")
-        logprob_vec, is_full = build_logprob_vector(logprob_source, tokenizer)
-        if is_full:
-            probs = torch.softmax(logprob_vec, dim=0)
+        step_logits = step.get("logits")
+        top_logprobs = step.get("top_logprobs")
+        if step_logits is not None:
+            topk, logsumexp = _topk_from_logits(step_logits, tokenizer, top_k)
+            if 0 <= chosen_id < step_logits.numel():
+                chosen_logit = float(step_logits[chosen_id])
+                chosen_prob = float(torch.exp(torch.tensor(chosen_logit - logsumexp)).item())
+            else:
+                chosen_prob = 0.0
+        elif top_logprobs is not None:
+            topk = _topk_from_logprobs(top_logprobs, tokenizer, top_k)
+            chosen_prob = 0.0
+            for entry in topk:
+                if int(entry.get("token_id", -1)) == int(chosen_id):
+                    chosen_prob = float(entry.get("prob", 0.0))
+                    break
         else:
-            probs = torch.exp(logprob_vec)
-        chosen_prob = float(probs[chosen_id]) if 0 <= chosen_id < probs.numel() else 0.0
+            raise ValueError("Missing logprobs for step; check config.")
         try:
             chosen_token = tokenizer.convert_ids_to_tokens(int(chosen_id))
         except Exception:
@@ -267,7 +296,7 @@ def build_step_records(step_items: List[Dict[str, Any]], tokenizer: Any) -> List
                 "chosen_token_id": chosen_id,
                 "chosen_token": chosen_token,
                 "chosen_prob": chosen_prob,
-                "probs": probs.cpu().tolist(),
+                "topk": topk,
             }
         )
     return step_records
@@ -298,7 +327,7 @@ def load_config(dataset_name: str) -> Dict[str, Any]:
     with initialize(version_base=None, config_path="."):
         cfg = compose(
             config_name="config",
-            overrides=[f"dataset={dataset_name}"],
+            overrides=[f"+dataset={dataset_name}"],
         )
     return OmegaConf.to_container(cfg, resolve=True)
 
@@ -348,7 +377,8 @@ def run(cfg: Dict[str, Any]) -> Path:
         if not step_items:
             raise ValueError("No logprobs returned from vLLM engine.")
 
-        step_records = build_step_records(step_items, tokenizer)
+        top_k = int(cfg["model"].get("top_logprobs", 20) or 20)
+        step_records = build_step_records(step_items, tokenizer, top_k)
         gold_answer, gold_solution, final_answer = parse_answers(
             dataset_cfg, row, generated_text
         )

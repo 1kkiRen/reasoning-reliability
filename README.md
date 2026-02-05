@@ -52,9 +52,8 @@ There is one workflow in this repo:
   per-step logprobs and writes Parquet.
 
 Important limitation: **vLLM only returns top-k logprobs with k <= 20** unless
-you have access to full logits. The Kaggle runner will use `output.logits` if
-vLLM provides them, otherwise it falls back to top-k logprobs. Full-vocab
-logprobs are not produced by this repo by default.
+you have access to full logits. This runner stores **only top-k** probabilities
+per step (no full-vocab probabilities).
 
 ### `runner-exp.py` (single file)
 - Runner driven by Hydra configs in `configs/` (model, dataset, prompt, runtime).
@@ -63,8 +62,11 @@ logprobs are not produced by this repo by default.
 - Requires `--dataset` (`gsm8k` or `math500`), supports `--limit`, `--max_tokens`,
   and `--do_sample`.
 - Runs directly via `python runner-exp.py` (the `main()` block is enabled).
-  Defaults: GSM8K sets `max_tokens=512`, MATH-500 sets `max_tokens=2048` as in the report.
+  Defaults: GSM8K sets `max_tokens=512`, MATH-500 sets `max_tokens=2048`
   via dataset config overrides.
+- Capability of P100 is 6.0, but Triton for vLLM requires >=7.0, so can change enforce_eager
+  `true` when capability is under 7.0. For others set it to false. 
+  The model config enables `enforce_eager: true` for older GPUs (e.g. P100).
 
 ## Metrics
 
