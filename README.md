@@ -1,4 +1,4 @@
-﻿# Calibration Models
+# Calibration Models
 
 Utilities for running math QA inference and computing calibration metrics, with
 token-level ECE variants. Outputs are stored in `results/` as Parquet by
