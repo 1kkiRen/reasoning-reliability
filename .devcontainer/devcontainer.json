@@ -1,0 +1,26 @@
+{
+  "name": "LLM-Confidence-Experiments",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "args": {}
+  },
+  "runArgs": ["--gpus=all", "--memory=70g"],
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-toolsai.jupyter",
+        "ms-vscode.cpptools"
+      ],
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  },
+  "mounts": [
+    "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=cached"
+  ],
+  "forwardPorts": [8888],
+  "workspaceFolder": "/workspace",
+  "remoteUser": "vscode"
+}

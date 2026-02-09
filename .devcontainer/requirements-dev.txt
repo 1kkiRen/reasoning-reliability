@@ -1,0 +1,15 @@
+lm-polygraph==0.5.0
+jupyterlab
+notebook
+ipykernel
+ipywidgets
+widgetsnbextension
+datasets
+huggingface-hub
+tqdm
+black
+flake8
+ipython
+pytest
+matplotlib
+seaborn
