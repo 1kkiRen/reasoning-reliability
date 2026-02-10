@@ -1,20 +1,3 @@
-"""
-Generate answers and compute PRR / AUROC in a single run.
-
-Loads a HuggingFace dataset, generates answers with a transformers model,
-computes per-token log-probs on the fly, and evaluates uncertainty quality
-using lm-polygraph (Perplexity → PRR, AUROC; quality via AccuracyMetric
-or BertScoreMetric).
-
-No intermediate files needed.
-
-Usage:
-    python run_and_evaluate.py --dataset gsm8k --limit 20
-    python run_and_evaluate.py --dataset math500 --limit 50 --quality-metric bertscore
-    python run_and_evaluate.py --dataset gsm8k --limit 100 --format latex --output table.tex
-"""
-from __future__ import annotations
-
 import argparse
 import math
 import sys
@@ -27,11 +10,7 @@ from datasets import load_dataset
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-# ── lm-polygraph built-ins ─────────────────────────────────────────────────
-# We import specific submodules directly.  The lm_polygraph top-level __init__
-# pulls in *all* estimators (incl. spacy-dependent ones), which may fail due to
-# binary incompatibilities in this environment.  We pre-register lightweight
-# stubs so the import chain never reaches them.
+
 import importlib
 import types as _types
 
@@ -60,43 +39,40 @@ from lm_polygraph.generation_metrics.bert_score import BertScoreMetric
 from lm_polygraph.ue_metrics.pred_rej_area import PredictionRejectionArea
 from lm_polygraph.ue_metrics.roc_auc import ROCAUC
 from lm_polygraph.ue_metrics.ue_metric import get_random_scores, normalize_metric
+from lm_polygraph.ue_metrics.ece import ECE
+
+try:
+    from lm_polygraph.estimators.focus import Focus
+    _FOCUS_AVAILABLE = True
+except Exception:
+    _FOCUS_AVAILABLE = False
+
+try:
+    from lm_polygraph.estimators.semantic_entropy import SemanticEntropy
+    _SE_AVAILABLE = True
+except Exception:
+    _SE_AVAILABLE = False
+
+try:
+    from lm_polygraph.utils.deberta import Deberta
+    _DEBERTA_AVAILABLE = True
+except Exception:
+    _DEBERTA_AVAILABLE = False
 
 
-# ── dataset configs ────────────────────────────────────────────────────────
-
-DATASETS: Dict[str, Dict[str, Any]] = {
-    "gsm8k": {
-        "hf_path": "openai/gsm8k",
-        "hf_config": "main",
-        "split": "test",
-        "question_col": "question",
-        "answer_col": "answer",
-        "solution_col": None,
-        "max_tokens": 512,
-    },
-    "math500": {
-        "hf_path": "HuggingFaceH4/MATH-500",
-        "hf_config": None,
-        "split": "test",
-        "question_col": "problem",
-        "answer_col": "answer",
-        "solution_col": "solution",
-        "max_tokens": 2048,
-    },
-}
-
-PROMPT_TEMPLATE = (
-    "You are an expert mathematitian. Solve the following math problem "
-    "step by step. Conclude the answer by putting your final answer "
-    "within \\boxed\\.\n\nProblem: {question}"
+# ── config loading ─────────────────────────────────────────────────────────
+from config_loader import (
+    list_configs,
+    load_dataset_config,
+    load_model_config,
+    load_prompt_config,
+    load_runtime_config,
 )
 
 QUALITY_METRICS = ["accuracy", "bertscore"]
 
 
 # ── answer extraction helpers ──────────────────────────────────────────────
-
-
 def extract_boxed_content(text: str) -> Optional[str]:
     marker = "\\boxed"
     start = 0
@@ -132,8 +108,6 @@ def parse_gold_answer(ds_cfg: Dict[str, Any], row: Dict[str, Any]) -> str:
 
 
 # ── generation ─────────────────────────────────────────────────────────────
-
-
 def resolve_dtype(value: Optional[str]) -> torch.dtype:
     if not value:
         return torch.float16
@@ -158,7 +132,17 @@ def generate_one(
     Generate text and return (generated_text, list_of_log_probs).
     log_probs[i] = log p(token_i | context).
     """
-    inputs = tokenizer(prompt, return_tensors="pt")
+    # Apply chat template if available (for Instruct models like Qwen2.5-Math-Instruct)
+    if hasattr(tokenizer, 'apply_chat_template') and tokenizer.chat_template is not None:
+        formatted_prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    else:
+        formatted_prompt = prompt
+    
+    inputs = tokenizer(formatted_prompt, return_tensors="pt")
     input_ids = inputs["input_ids"].to(model.device)
 
     with torch.no_grad():
@@ -174,7 +158,7 @@ def generate_one(
 
     prompt_len = input_ids.shape[1]
     generated_ids = outputs.sequences[0][prompt_len:]
-    generated_text = tokenizer.decode(generated_ids, skip_special_tokens=False)
+    generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
 
     scores = outputs.scores or []
     log_probs: List[float] = []
@@ -193,9 +177,299 @@ def generate_one(
     return generated_text, log_probs
 
 
+@dataclass
+class BatchResult:
+    """Result of a single generation for one prompt."""
+    text: str
+    log_probs: List[float]
+    token_ids: Optional[List[int]] = None
+    full_log_probs: Optional[np.ndarray] = None   # (seq_len, vocab_size)
+    attention: Optional[np.ndarray] = None          # aggregated attention map
+
+
+def generate_batch(
+    model: Any,
+    tokenizer: Any,
+    prompts: List[str],
+    max_tokens: int,
+    do_sample: bool,
+    temperature: float,
+    top_p: float,
+    *,
+    full_logprobs: bool = False,
+    collect_attention: bool = False,
+) -> List[BatchResult]:
+    """
+    Batched generation: process *all* prompts in one forward pass.
+    Returns list of BatchResult.
+
+    Extra keyword arguments:
+        full_logprobs   – if True, store full-vocabulary log-probs per token
+                          (needed for Focus ECE).
+        collect_attention – if True, perform a separate forward pass over the
+                           generated sequence to capture attention maps
+                           (needed for Focus ECE).
+    """
+    # Apply chat template if available (for Instruct models like Qwen2.5-Math-Instruct)
+    if hasattr(tokenizer, 'apply_chat_template') and tokenizer.chat_template is not None:
+        formatted_prompts = [
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for prompt in prompts
+        ]
+    else:
+        formatted_prompts = prompts
+
+    inputs = tokenizer(
+        formatted_prompts, return_tensors="pt", padding=True, truncation=False,
+    ).to(model.device)
+
+    with torch.no_grad():
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens=max_tokens,
+            do_sample=do_sample,
+            temperature=temperature if do_sample else 1.0,
+            top_p=top_p if do_sample else 1.0,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+
+    scores = outputs.scores or []          # len == max generated steps
+    pad_id = tokenizer.pad_token_id
+    results: List[BatchResult] = []
+
+    for i in range(len(prompts)):
+        input_len = inputs["input_ids"].shape[1]
+        gen_ids = outputs.sequences[i][input_len:]
+
+        # strip trailing pad / eos
+        gen_list = gen_ids.tolist()
+        while gen_list and gen_list[-1] == pad_id:
+            gen_list.pop()
+
+        generated_text = tokenizer.decode(gen_list, skip_special_tokens=True)
+
+        log_probs: List[float] = []
+        full_lp_rows: List[np.ndarray] = []  # only populated when full_logprobs=True
+        for step_idx, token_id in enumerate(gen_list):
+            if step_idx < len(scores):
+                logits = scores[step_idx][i].to(torch.float32)
+                log_softmax = logits - torch.logsumexp(logits, dim=0)
+                if 0 <= token_id < logits.numel():
+                    lp = float(log_softmax[token_id].item())
+                else:
+                    lp = -30.0
+                if full_logprobs:
+                    full_lp_rows.append(log_softmax.cpu().numpy())
+            else:
+                lp = -30.0
+            log_probs.append(lp)
+
+        br = BatchResult(
+            text=generated_text,
+            log_probs=log_probs,
+            token_ids=gen_list if (full_logprobs or collect_attention) else None,
+            full_log_probs=np.stack(full_lp_rows, axis=0) if full_lp_rows else None,
+        )
+        results.append(br)
+
+    # ── optional: collect attention maps via a separate forward pass ──
+    if collect_attention:
+        results = _attach_attention_maps(model, tokenizer, prompts, results)
+
+    return results
+
+
+def _attach_attention_maps(
+    model: Any,
+    tokenizer: Any,
+    prompts: List[str],
+    results: List[BatchResult],
+) -> List[BatchResult]:
+    """Run a forward pass over each (prompt + generation) to capture attention.
+
+    We process one example at a time to avoid OOM (attention tensors are large).
+    For each example the attention is aggregated to a 2-D matrix of shape
+    (gen_len, gen_len) by taking the max over layers and heads, then slicing
+    only the generated-token portion.
+    """
+    for idx, br in enumerate(results):
+        if br.token_ids is None:
+            continue
+        full_text = prompts[idx] + br.text
+        enc = tokenizer(full_text, return_tensors="pt").to(model.device)
+        prompt_len = enc["input_ids"].shape[1] - len(br.token_ids)
+        with torch.no_grad():
+            fwd = model(**enc, output_attentions=True)
+        # fwd.attentions: tuple of (batch, heads, seq, seq) per layer
+        # Stack → (layers, heads, seq, seq), take max over layers & heads
+        attn = torch.stack(fwd.attentions, dim=0)[:, 0]  # (layers, heads, seq, seq)
+        attn_max = attn.max(dim=0).values.max(dim=0).values  # (seq, seq)
+        gen_attn = attn_max[prompt_len:, prompt_len:].cpu().numpy()  # (gen_len, gen_len)
+        br.attention = gen_attn
+    return results
+
+
+def generate_samples(
+    model: Any,
+    tokenizer: Any,
+    prompts: List[str],
+    max_tokens: int,
+    num_samples: int,
+    temperature: float,
+    top_p: float,
+) -> Tuple[List[List[str]], List[List[float]]]:
+    """Generate *num_samples* sampled completions per prompt.
+
+    Returns:
+        sample_texts  – list (len=batch) of lists (len=num_samples) of strings.
+        sample_log_probs – list (len=batch) of lists (len=num_samples) of floats
+                           (mean log-prob of each sample).
+    """
+    all_texts: List[List[str]] = [[] for _ in prompts]
+    all_lps: List[List[float]] = [[] for _ in prompts]
+
+    # Apply chat template if available (for Instruct models like Qwen2.5-Math-Instruct)
+    if hasattr(tokenizer, 'apply_chat_template') and tokenizer.chat_template is not None:
+        formatted_prompts = [
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for prompt in prompts
+        ]
+    else:
+        formatted_prompts = prompts
+
+    inputs = tokenizer(
+        formatted_prompts, return_tensors="pt", padding=True, truncation=False,
+    ).to(model.device)
+    pad_id = tokenizer.pad_token_id
+
+    for _ in range(num_samples):
+        with torch.no_grad():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=max_tokens,
+                do_sample=True,
+                temperature=temperature,
+                top_p=top_p,
+                return_dict_in_generate=True,
+                output_scores=True,
+            )
+        scores = outputs.scores or []
+        input_len = inputs["input_ids"].shape[1]
+
+        for i in range(len(prompts)):
+            gen_ids = outputs.sequences[i][input_len:].tolist()
+            while gen_ids and gen_ids[-1] == pad_id:
+                gen_ids.pop()
+            text = tokenizer.decode(gen_ids, skip_special_tokens=True)
+            all_texts[i].append(text)
+
+            # mean log-prob for this sample
+            lps: List[float] = []
+            for step_idx, token_id in enumerate(gen_ids):
+                if step_idx < len(scores):
+                    logits = scores[step_idx][i].to(torch.float32)
+                    log_softmax = logits - torch.logsumexp(logits, dim=0)
+                    if 0 <= token_id < logits.numel():
+                        lps.append(float(log_softmax[token_id].item()))
+                    else:
+                        lps.append(-30.0)
+                else:
+                    lps.append(-30.0)
+            mean_lp = float(np.mean(lps)) if lps else -30.0
+            all_lps[i].append(mean_lp)
+
+    return all_texts, all_lps
+
+
+# ── semantic clustering helpers ────────────────────────────────────────────
+def compute_semantic_classes_entail(
+    sample_texts: List[List[str]],
+    nli_model: Any,
+    nli_batch_size: int = 10,
+) -> Dict[str, Any]:
+    """Cluster sampled texts per input into semantic equivalence classes
+    using a DeBERTa NLI model.
+
+    Returns a dict with ``class_to_sample`` and ``sample_to_class`` – the
+    same structure that :class:`SemanticEntropy` expects under the key
+    ``semantic_classes_entail``.
+    """
+    import torch.nn as nn
+
+    deberta = nli_model.deberta
+    deberta_tok = nli_model.deberta_tokenizer
+    device = nli_model.device
+    ent_id = deberta.config.label2id["ENTAILMENT"]
+    softmax = nn.Softmax(dim=1)
+
+    sample_to_class: Dict[int, Dict[int, int]] = {}
+    class_to_sample: Dict[int, List[List[int]]] = {}
+
+    for idx, texts in enumerate(sample_texts):
+        n = len(texts)
+        # Build pairwise entailment matrix (n x n boolean)
+        is_entail = np.zeros((n, n), dtype=bool)
+        np.fill_diagonal(is_entail, True)
+        pairs_ij: List[Tuple[int, int]] = []
+        for ii in range(n):
+            for jj in range(n):
+                if ii != jj:
+                    pairs_ij.append((ii, jj))
+
+        if pairs_ij:
+            # Batched NLI
+            fwd_ent = []
+            for start in range(0, len(pairs_ij), nli_batch_size):
+                batch_pairs = pairs_ij[start:start + nli_batch_size]
+                encoded = deberta_tok.batch_encode_plus(
+                    [(texts[a], texts[b]) for a, b in batch_pairs],
+                    padding=True, return_tensors="pt", truncation=True,
+                    truncation_strategy='longest_first', return_overflowing_tokens=False,
+                    max_length=512,
+                ).to(device)
+                with torch.no_grad():
+                    logits = deberta(**encoded).logits
+                probs = softmax(logits)
+                fwd_ent.extend((probs[:, ent_id] > 0.5).cpu().tolist())
+
+            for k, (ii, jj) in enumerate(pairs_ij):
+                is_entail[ii, jj] = fwd_ent[k]
+
+        # Greedy clustering: assign samples to classes via bidirectional entailment.
+        s2c: Dict[int, int] = {0: 0}
+        c2s: List[List[int]] = [[0]]
+        for i in range(1, n):
+            assigned = False
+            for cid in range(len(c2s)):
+                rep = c2s[cid][0]
+                if is_entail[rep, i] and is_entail[i, rep]:
+                    c2s[cid].append(i)
+                    s2c[i] = cid
+                    assigned = True
+                    break
+            if not assigned:
+                s2c[i] = len(c2s)
+                c2s.append([i])
+
+        sample_to_class[idx] = s2c
+        class_to_sample[idx] = c2s
+
+    return {
+        "sample_to_class": sample_to_class,
+        "class_to_sample": class_to_sample,
+    }
+
+
 # ── metric computation (lm-polygraph) ─────────────────────────────────────
-
-
 def compute_metrics(
     preds: List[str],
     golds: List[str],
@@ -203,14 +477,29 @@ def compute_metrics(
     quality_metric: str,
     bert_scorer: Optional[BertScoreMetric],
     auroc_threshold: float,
+    extra_stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Optional[float]]:
+    """Compute quality, PRR, AUROC **and** ECE metrics.
+
+    ECE is computed for three uncertainty estimators:
+      * Perplexity  – always available (uses greedy_log_likelihoods).
+      * Focus        – requires greedy_log_probs, greedy_tokens,
+                       attention_all, tokenizer in *extra_stats*.
+      * SemanticEntropy – requires sample_log_probs, sample_texts,
+                          semantic_classes_entail in *extra_stats*.
+
+    If the required statistics are missing the corresponding ECE value
+    is returned as ``None``.
+    """
     if not preds:
         return {}
 
-    stats = {
+    stats: Dict[str, Any] = {
         "greedy_texts": preds,
         "greedy_log_likelihoods": log_likelihoods,
     }
+    if extra_stats:
+        stats.update(extra_stats)
 
     # quality (target signal)
     accuracy_metric = AccuracyMetric()
@@ -255,18 +544,64 @@ def compute_metrics(
         except Exception:
             auroc_val = None
 
+    # ── ECE (Expected Calibration Error) ─────────────────────────────────
+    ece_metric = ECE(normalize=True)
+    binary_ece = binary  # same binarised quality signal used for AUROC
+
+    # ECE – Perplexity (always available)
+    try:
+        ece_perplexity = float(ece_metric(ue.tolist(), binary_ece.tolist()))
+    except Exception:
+        ece_perplexity = None
+
+    # ECE – Focus
+    _focus_keys = {"greedy_log_probs", "greedy_tokens", "attention_all", "tokenizer"}
+    ece_focus: Optional[float] = None
+    if _FOCUS_AVAILABLE and _focus_keys.issubset(stats):
+        try:
+            focus_est = Focus(
+                gamma=0.5,
+                p=0.1,
+                model_name=str(stats.get("model_name", "")),
+                path="/tmp/focus_idf.pkl",
+                idf_dataset="carlosejimenez/wikitext__wikitext-2-raw-v1",
+                trust_remote_code=False,
+                idf_seed=42,
+                idf_dataset_size=1000,
+                spacy_path="en_core_web_sm",
+            )
+            focus_ue = focus_est(stats)
+            ece_focus = float(ece_metric(focus_ue.tolist(), binary_ece.tolist()))
+        except Exception as e:
+            import logging
+            logging.warning(f"Focus ECE computation failed: {e}")
+            ece_focus = None
+
+    # ECE – Semantic Entropy
+    _se_keys = {"sample_log_probs", "sample_texts", "semantic_classes_entail"}
+    ece_semantic_entropy: Optional[float] = None
+    if _SE_AVAILABLE and _se_keys.issubset(stats):
+        try:
+            se_ue = SemanticEntropy()(stats)
+            ece_semantic_entropy = float(ece_metric(se_ue.tolist(), binary_ece.tolist()))
+        except Exception as e:
+            import logging
+            logging.warning(f"Semantic Entropy ECE computation failed: {e}")
+            ece_semantic_entropy = None
+
     return {
         "accuracy": accuracy,
         "mean_quality": mean_quality,
         "prr": prr_val,
         "prr_norm": prr_norm,
         "auroc": auroc_val,
+        "ece_perplexity": ece_perplexity,
+        "ece_focus": ece_focus,
+        "ece_semantic_entropy": ece_semantic_entropy,
     }
 
 
 # ── formatting ─────────────────────────────────────────────────────────────
-
-
 def _fmt(v: Optional[float], d: int) -> str:
     return "N/A" if v is None else f"{v:.{d}f}"
 
@@ -294,83 +629,201 @@ def render_latex(headers: List[str], rows: List[List[str]]) -> str:
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────
-
-
 def parse_args() -> argparse.Namespace:
+    available_datasets = list_configs("dataset")
+    available_models = list_configs("model")
+    available_prompts = list_configs("prompt")
+    available_runtimes = list_configs("runtime")
+
     p = argparse.ArgumentParser(
         description="Generate answers + compute PRR/AUROC in one run."
     )
-    p.add_argument("--dataset", required=True, choices=list(DATASETS.keys()),
-                   help="Dataset name.")
-    p.add_argument("--model", default="Qwen/Qwen2.5-Math-1.5B-Instruct",
-                   help="HuggingFace model name/path.")
-    p.add_argument("--dtype", default="float16",
-                   help="Model dtype (float16/bfloat16/float32).")
+    # ── config selectors ──
+    p.add_argument("--dataset", required=True, choices=available_datasets,
+                   help="Dataset config name (from configs/dataset/).")
+    p.add_argument("--model-config", default="qwen2_5_math_1_5b",
+                   choices=available_models,
+                   help="Model config name (from configs/model/).")
+    p.add_argument("--prompt-config", default="qwen_math",
+                   choices=available_prompts,
+                   help="Prompt config name (from configs/prompt/).")
+    p.add_argument("--runtime-config", default="default",
+                   choices=available_runtimes,
+                   help="Runtime config name (from configs/runtime/).")
+    # ── CLI overrides (take precedence over config values) ──
+    p.add_argument("--model", default=None,
+                   help="Override model name/path from config.")
+    p.add_argument("--dtype", default=None,
+                   help="Override model dtype (float16/bfloat16/float32).")
     p.add_argument("--limit", type=int, default=None,
-                   help="Limit number of dataset examples.")
+                   help="Limit number of dataset examples (overrides config).")
     p.add_argument("--max-tokens", type=int, default=None,
-                   help="Max new tokens to generate (overrides dataset default).")
-    p.add_argument("--do-sample", action="store_true",
-                   help="Use sampling instead of greedy decoding.")
-    p.add_argument("--temperature", type=float, default=0.6)
-    p.add_argument("--top-p", type=float, default=0.95)
+                   help="Max new tokens to generate (overrides config).")
+    p.add_argument("--do-sample", action="store_true", default=None,
+                   help="Force sampling instead of greedy decoding.")
+    p.add_argument("--temperature", type=float, default=None,
+                   help="Sampling temperature (overrides config).")
+    p.add_argument("--top-p", type=float, default=None,
+                   help="Top-p nucleus sampling (overrides config).")
+    # ── evaluation settings ──
     p.add_argument("--quality-metric", choices=QUALITY_METRICS, default="accuracy",
                    help="Quality metric: 'accuracy' (exact-match) or 'bertscore'.")
     p.add_argument("--bertscore-lang", default="en")
     p.add_argument("--auroc-threshold", type=float, default=0.5,
                    help="BERTScore binarization threshold for AUROC.")
+    p.add_argument("--batch-size", type=int, default=32,
+                   help="Batch size for generation (default 32).")
     p.add_argument("--format", choices=["markdown", "latex"], default="markdown")
     p.add_argument("--digits", type=int, default=4)
     p.add_argument("--output", type=str, default=None,
                    help="Write result table to file.")
+    # ── Focus ECE collection flags ──
+    p.add_argument("--full-logprobs", action="store_true", default=False,
+                   help="Collect full-vocabulary log-probs for every generated token "
+                        "(required for Focus ECE).")
+    p.add_argument("--collect-attention", action="store_true", default=False,
+                   help="Collect attention maps via a separate forward pass "
+                        "(required for Focus ECE).")
+    # ── Semantic Entropy ECE collection flags ──
+    p.add_argument("--num-samples", type=int, default=1,
+                   help="Number of sampled generations per input. Values > 1 enable "
+                        "Semantic Entropy ECE (default: 1 = greedy only).")
+    p.add_argument("--nli-model", type=str, default="microsoft/deberta-large-mnli",
+                   help="NLI model for semantic clustering (default: "
+                        "microsoft/deberta-large-mnli).")
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    ds_cfg = DATASETS[args.dataset]
-    max_tokens = args.max_tokens or ds_cfg["max_tokens"]
+
+    # ── load configs from YAML files ──
+    ds_cfg, ds_model_overrides = load_dataset_config(args.dataset)
+    model_cfg = load_model_config(args.model_config)
+    prompt_cfg = load_prompt_config(args.prompt_config)
+    runtime_cfg = load_runtime_config(args.runtime_config)
+
+    # Dataset-level model overrides (e.g. per-dataset max_tokens)
+    model_cfg.update(ds_model_overrides)
+
+    # ── resolve final values: CLI overrides > config ──
+    model_name = args.model if args.model else model_cfg["name"]
+    dtype = args.dtype if args.dtype else model_cfg.get("dtype", "float16")
+    max_tokens = args.max_tokens if args.max_tokens else int(model_cfg.get("max_tokens", 512))
+    do_sample = args.do_sample if args.do_sample is not None else bool(model_cfg.get("do_sample", False))
+    temperature = args.temperature if args.temperature is not None else float(model_cfg.get("temperature", 0.6))
+    top_p = args.top_p if args.top_p is not None else float(model_cfg.get("top_p", 0.95))
+    limit = args.limit if args.limit is not None else runtime_cfg.get("limit")
+    prompt_template = prompt_cfg["template"]
 
     # ── load model ──
-    print(f"Loading model {args.model} ...", file=sys.stderr)
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    print(f"Loading model {model_name} ...", file=sys.stderr)
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
-        args.model,
+        model_name,
         trust_remote_code=True,
-        torch_dtype=resolve_dtype(args.dtype),
+        torch_dtype=resolve_dtype(dtype),
         device_map="auto",
     )
     model.eval()
     print(f"Model loaded on {model.device}.", file=sys.stderr)
 
     # ── load dataset ──
-    ds = load_dataset(ds_cfg["hf_path"], ds_cfg["hf_config"], split=ds_cfg["split"])
-    if args.limit:
-        ds = ds.select(range(min(args.limit, len(ds))))
+    ds = load_dataset(ds_cfg["hf_path"], ds_cfg.get("hf_config"), split=ds_cfg["split"])
+    if limit:
+        ds = ds.select(range(min(limit, len(ds))))
     print(f"Dataset {args.dataset}: {len(ds)} examples.", file=sys.stderr)
+
+    # ── prepare tokenizer for batched left-padded generation ──
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer.padding_side = "left"
+
+    batch_size = args.batch_size
+    want_focus = args.full_logprobs and args.collect_attention
+    want_se = args.num_samples > 1
+
+    if want_focus and not _FOCUS_AVAILABLE:
+        print("WARNING: --full-logprobs / --collect-attention set but Focus "
+              "estimator could not be imported (missing spacy?). "
+              "ECE-Focus will be None.", file=sys.stderr)
+    if want_se and not _SE_AVAILABLE:
+        print("WARNING: --num-samples > 1 set but SemanticEntropy estimator "
+              "could not be imported. ECE-SemanticEntropy will be None.",
+              file=sys.stderr)
+    if want_se and not _DEBERTA_AVAILABLE:
+        print("WARNING: --num-samples > 1 set but lm_polygraph.utils.deberta "
+              "could not be imported. Semantic clustering will be skipped.",
+              file=sys.stderr)
 
     # ── generate + collect ──
     preds: List[str] = []
     golds: List[str] = []
     log_likelihoods: List[List[float]] = []
 
-    for row in tqdm(ds, desc=f"Generating ({args.dataset})"):
-        question = str(row.get(ds_cfg["question_col"], "") or "")
-        prompt = PROMPT_TEMPLATE.format(question=question)
+    # Focus-related accumulators (per example)
+    all_greedy_log_probs: List[Optional[np.ndarray]] = []   # (seq, vocab)
+    all_greedy_tokens: List[Optional[List[int]]] = []
+    all_attention: List[Optional[np.ndarray]] = []
 
-        generated_text, log_probs = generate_one(
-            model, tokenizer, prompt, max_tokens,
-            args.do_sample, args.temperature, args.top_p,
+    # Semantic Entropy accumulators
+    all_sample_texts: List[List[str]] = []
+    all_sample_log_probs: List[List[float]] = []
+
+    # pre-build prompts & golds
+    all_prompts: List[str] = []
+    all_golds: List[str] = []
+    for row in ds:
+        question = str(row.get(ds_cfg["question_col"], "") or "")
+        all_prompts.append(prompt_template.format(question=question))
+        all_golds.append(parse_gold_answer(ds_cfg, row))
+
+    # ── greedy generation (+ optional full logprobs / attention) ──
+    n_batches = math.ceil(len(all_prompts) / batch_size)
+    for batch_idx in tqdm(range(n_batches), desc=f"Generating ({args.dataset})"):
+        start = batch_idx * batch_size
+        end = min(start + batch_size, len(all_prompts))
+        batch_prompts = all_prompts[start:end]
+
+        batch_results = generate_batch(
+            model, tokenizer, batch_prompts, max_tokens,
+            do_sample, temperature, top_p,
+            full_logprobs=args.full_logprobs,
+            collect_attention=args.collect_attention,
         )
 
-        gold = parse_gold_answer(ds_cfg, row)
-        pred = extract_boxed_content(generated_text) or ""
+        for j, br in enumerate(batch_results):
+            pred = extract_boxed_content(br.text) or ""
+            preds.append(pred)
+            golds.append(all_golds[start + j])
+            log_likelihoods.append(br.log_probs)
+            all_greedy_log_probs.append(br.full_log_probs)
+            all_greedy_tokens.append(br.token_ids)
+            all_attention.append(br.attention)
 
-        golds.append(gold)
-        preds.append(pred)
-        log_likelihoods.append(log_probs)
+    # ── sampled generation (for Semantic Entropy) ──
+    if want_se:
+        se_temperature = temperature if temperature > 0 else 0.7
+        print(f"Generating {args.num_samples} samples per input for "
+              f"Semantic Entropy...", file=sys.stderr)
+        se_sample_texts: List[List[str]] = [[] for _ in all_prompts]
+        se_sample_lps: List[List[float]] = [[] for _ in all_prompts]
+        for batch_idx in tqdm(range(n_batches), desc="Sampling"):
+            start = batch_idx * batch_size
+            end = min(start + batch_size, len(all_prompts))
+            batch_prompts = all_prompts[start:end]
+            s_texts, s_lps = generate_samples(
+                model, tokenizer, batch_prompts, max_tokens,
+                args.num_samples, se_temperature, top_p,
+            )
+            for j in range(len(batch_prompts)):
+                se_sample_texts[start + j] = s_texts[j]
+                se_sample_lps[start + j] = s_lps[j]
+        all_sample_texts = se_sample_texts
+        all_sample_log_probs = se_sample_lps
 
-    # ── free GPU memory before BERTScore ──
+    # ── free GPU memory before BERTScore / NLI ──
+    print("Generation done. Freeing GPU memory...", file=sys.stderr)
     del model
     torch.cuda.empty_cache()
 
@@ -380,21 +833,68 @@ def main() -> None:
         print("Loading BERTScore model...", file=sys.stderr)
         bert_scorer = BertScoreMetric(lang=args.bertscore_lang)
 
+    # ── build extra_stats for Focus / Semantic Entropy ECE ──
+    extra_stats: Dict[str, Any] = {}
+
+    # Focus stats
+    if want_focus and all(x is not None for x in all_greedy_log_probs):
+        extra_stats["greedy_log_probs"] = all_greedy_log_probs
+        extra_stats["greedy_tokens"] = [
+            np.array(t, dtype=np.int64) for t in all_greedy_tokens
+        ]
+        extra_stats["attention_all"] = all_attention
+        extra_stats["tokenizer"] = tokenizer
+        extra_stats["model_name"] = model_name
+        print("Focus ECE statistics collected.", file=sys.stderr)
+    elif want_focus:
+        print("WARNING: some Focus statistics are missing (None). "
+              "ECE-Focus will be None.", file=sys.stderr)
+
+    # Semantic Entropy stats
+    if want_se and all_sample_texts:
+        extra_stats["sample_texts"] = all_sample_texts
+        extra_stats["sample_log_probs"] = all_sample_log_probs
+        # Compute semantic clustering via NLI
+        if _DEBERTA_AVAILABLE:
+            print("Loading NLI model for semantic clustering...", file=sys.stderr)
+            try:
+                nli = Deberta(deberta_path=args.nli_model, batch_size=10)
+                print("Computing semantic classes...", file=sys.stderr)
+                sem_classes = compute_semantic_classes_entail(
+                    all_sample_texts, nli, nli_batch_size=10,
+                )
+                extra_stats["semantic_classes_entail"] = sem_classes
+                print("Semantic Entropy ECE statistics collected.", file=sys.stderr)
+                # free NLI model memory
+                del nli
+                torch.cuda.empty_cache()
+            except Exception as e:
+                print(f"WARNING: semantic clustering failed: {e}", file=sys.stderr)
+        else:
+            print("WARNING: Deberta not available – skipping semantic "
+                  "clustering. ECE-SemanticEntropy will be None.",
+                  file=sys.stderr)
+
     # ── compute metrics ──
     print("Computing metrics...", file=sys.stderr)
     m = compute_metrics(
         preds, golds, log_likelihoods,
         args.quality_metric, bert_scorer, args.auroc_threshold,
+        extra_stats=extra_stats if extra_stats else None,
     )
 
     # ── build table ──
     d = args.digits
     headers = ["Model", "Dataset", "Quality", "N", "Accuracy", "MeanQuality",
-               "PRR", "PRR_norm", "AUROC"]
+               "PRR", "PRR_norm", "AUROC",
+               "ECE_Perplexity", "ECE_Focus", "ECE_SemEntropy"]
     rows = [[
-        args.model, args.dataset, args.quality_metric, str(len(preds)),
+        model_name, args.dataset, args.quality_metric, str(len(preds)),
         _fmt(m.get("accuracy"), d), _fmt(m.get("mean_quality"), d),
         _fmt(m.get("prr"), d), _fmt(m.get("prr_norm"), d), _fmt(m.get("auroc"), d),
+        _fmt(m.get("ece_perplexity"), d),
+        _fmt(m.get("ece_focus"), d),
+        _fmt(m.get("ece_semantic_entropy"), d),
     ]]
 
     table = render_latex(headers, rows) if args.format == "latex" else render_markdown(headers, rows)
@@ -406,6 +906,9 @@ def main() -> None:
     print(f"  PRR:      {_fmt(m.get('prr'), 4)}", file=sys.stderr)
     print(f"  PRR_norm: {_fmt(m.get('prr_norm'), 4)}", file=sys.stderr)
     print(f"  AUROC:    {_fmt(m.get('auroc'), 4)}", file=sys.stderr)
+    print(f"  ECE(Perplexity):      {_fmt(m.get('ece_perplexity'), 4)}", file=sys.stderr)
+    print(f"  ECE(Focus):           {_fmt(m.get('ece_focus'), 4)}", file=sys.stderr)
+    print(f"  ECE(SemanticEntropy): {_fmt(m.get('ece_semantic_entropy'), 4)}", file=sys.stderr)
     print(file=sys.stderr)
 
     if args.output:
