@@ -1,5 +1,6 @@
 import argparse
 import math
+import random
 import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -8,7 +9,7 @@ import numpy as np
 import torch
 from datasets import load_dataset
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 
 import importlib
@@ -42,10 +43,10 @@ from lm_polygraph.ue_metrics.ue_metric import get_random_scores, normalize_metri
 from lm_polygraph.ue_metrics.ece import ECE
 
 try:
-    from lm_polygraph.estimators.focus import Focus
-    _FOCUS_AVAILABLE = True
+    from lm_polygraph.estimators.attention_score import AttentionScore
+    _ATTENTIONSCORE_AVAILABLE = True
 except Exception:
-    _FOCUS_AVAILABLE = False
+    _ATTENTIONSCORE_AVAILABLE = False
 
 try:
     from lm_polygraph.estimators.semantic_entropy import SemanticEntropy
@@ -205,10 +206,10 @@ def generate_batch(
 
     Extra keyword arguments:
         full_logprobs   – if True, store full-vocabulary log-probs per token
-                          (needed for Focus ECE).
+                          (needed for AttentionScore ECE).
         collect_attention – if True, perform a separate forward pass over the
                            generated sequence to capture attention maps
-                           (needed for Focus ECE).
+                           (needed for AttentionScore ECE).
     """
     # Apply chat template if available (for Instruct models like Qwen2.5-Math-Instruct)
     if hasattr(tokenizer, 'apply_chat_template') and tokenizer.chat_template is not None:
@@ -293,24 +294,121 @@ def _attach_attention_maps(
     """Run a forward pass over each (prompt + generation) to capture attention.
 
     We process one example at a time to avoid OOM (attention tensors are large).
-    For each example the attention is aggregated to a 2-D matrix of shape
-    (gen_len, gen_len) by taking the max over layers and heads, then slicing
-    only the generated-token portion.
+    For each example, we collect a 4D attention tensor in shape
+    (1, heads, seq, seq): only a single (middle) layer is kept to reduce RAM.
     """
+    import logging
+    
+    # First pass: collect attention tensors
     for idx, br in enumerate(results):
-        if br.token_ids is None:
+        if br.token_ids is None or len(br.token_ids) == 0:
+            br.attention = None
             continue
+        
+        # Tokenize prompt and full text separately to get accurate lengths
         full_text = prompts[idx] + br.text
-        enc = tokenizer(full_text, return_tensors="pt").to(model.device)
-        prompt_len = enc["input_ids"].shape[1] - len(br.token_ids)
+        enc_full = tokenizer(full_text, return_tensors="pt").to(model.device)
+        enc_prompt = tokenizer(prompts[idx], return_tensors="pt").to(model.device)
+        
+        total_len = enc_full["input_ids"].shape[1]
+        prompt_len = enc_prompt["input_ids"].shape[1]
+        
+        # Validate dimensions
+        if prompt_len >= total_len or prompt_len < 0 or total_len <= 0:
+            logging.warning(
+                f"Invalid attention dimensions: prompt_len={prompt_len}, "
+                f"total_len={total_len}. Skipping attention for this example."
+            )
+            br.attention = None
+            continue
+        
+        gen_len = total_len - prompt_len
+        if gen_len <= 0:
+            logging.warning(
+                f"Generated length is non-positive: gen_len={gen_len}. "
+                f"Skipping attention for this example."
+            )
+            br.attention = None
+            continue
+        
+        logging.debug(f"Example {idx}: total_len={total_len}, prompt_len={prompt_len}, gen_len={gen_len}, token_ids_len={len(br.token_ids)}")
+        print(f"[ATTN_DEBUG] Example {idx}: total_len={total_len}, prompt_len={prompt_len}, gen_len={gen_len}, token_ids_len={len(br.token_ids)}", file=sys.stderr)
+        
         with torch.no_grad():
-            fwd = model(**enc, output_attentions=True)
+            fwd = model(**enc_full, output_attentions=True)
+        
         # fwd.attentions: tuple of (batch, heads, seq, seq) per layer
-        # Stack → (layers, heads, seq, seq), take max over layers & heads
-        attn = torch.stack(fwd.attentions, dim=0)[:, 0]  # (layers, heads, seq, seq)
-        attn_max = attn.max(dim=0).values.max(dim=0).values  # (seq, seq)
-        gen_attn = attn_max[prompt_len:, prompt_len:].cpu().numpy()  # (gen_len, gen_len)
-        br.attention = gen_attn
+        # Stack to preserve layer information: (layers, batch, heads, seq, seq)
+        attn = torch.stack(fwd.attentions, dim=0)  # (layers, batch, heads, seq, seq)
+        attn = attn[:, 0, :, :, :].cpu().float().numpy()  # (layers, heads, seq, seq)
+        # Keep only one layer (middle) to reduce RAM usage.
+        mid_layer_idx = attn.shape[0] // 2
+        attn = attn[mid_layer_idx:mid_layer_idx + 1]
+        # Convert to float32 to avoid precision issues with float16
+        attn = attn.astype(np.float32)
+        
+        nan_percentage = 100 * np.isnan(attn).sum() / attn.size
+        # Check diagonal validity: for sliding-window attention, overall NaN% can be
+        # very high (>95%) but the diagonal (self-attention) values are still valid.
+        mid_layer = 0
+        diag_sample = np.diag(attn[mid_layer, 0, :, :])
+        diag_valid_pct = 100 * np.sum(~np.isnan(diag_sample) & (diag_sample > 0)) / len(diag_sample)
+        print(f"[ATTN_DEBUG] Attention shape: {attn.shape}, dtype={attn.dtype}, "
+              f"NaN%={nan_percentage:.1f}, diag_valid%={diag_valid_pct:.1f}", file=sys.stderr)
+        
+        # Skip only if diagonal values are completely invalid
+        if diag_valid_pct == 0:
+            logging.warning(
+                f"Attention diagonal has 0% valid values. "
+                f"Skipping AttentionScore for this example."
+            )
+            br.attention = None
+            continue
+        
+        logging.debug(f"Attention shape: {attn.shape}, dtype={attn.dtype}, min={np.nanmin(attn):.6f}, max={np.nanmax(attn):.6f}, has_nan={np.isnan(attn).any()}")
+        
+        # Validate attention tensor shape
+        if attn.shape[2] != total_len or attn.shape[3] != total_len:
+            logging.warning(
+                f"Attention shape mismatch: expected ({attn.shape[0]}, {attn.shape[1]}, "
+                f"{total_len}, {total_len}), got {attn.shape}. "
+                f"Skipping attention for this example."
+            )
+            br.attention = None
+            continue
+        
+        # Slice to only generated tokens: (layers, heads, gen_len, gen_len)
+        attn_gen = attn[:, :, prompt_len:, prompt_len:].copy()
+        
+        # Check diagonal validity in generated portion
+        gen_diag = np.diag(attn_gen[mid_layer, 0, :, :])
+        gen_diag_valid_pct = 100 * np.sum(~np.isnan(gen_diag) & (gen_diag > 0)) / max(len(gen_diag), 1)
+        print(f"[ATTN_DEBUG] Generated attention shape: {attn_gen.shape}, "
+              f"diag_valid%={gen_diag_valid_pct:.1f}, sample={gen_diag[:5]}", file=sys.stderr)
+        
+        # Skip only if generated diagonal is completely invalid
+        if gen_diag_valid_pct == 0:
+            logging.warning(
+                f"Generated attention diagonal has 0% valid values. "
+                f"Skipping AttentionScore for this example."
+            )
+            br.attention = None
+            continue
+        
+        logging.debug(f"Generated attention shape: {attn_gen.shape}, min={np.nanmin(attn_gen):.6f}, max={np.nanmax(attn_gen):.6f}, has_nan={np.isnan(attn_gen).any()}")
+        
+        # Final validation
+        if attn_gen.shape[2] != gen_len or attn_gen.shape[3] != gen_len:
+            logging.warning(
+                f"Generated attention shape mismatch: expected ({attn_gen.shape[0]}, "
+                f"{attn_gen.shape[1]}, {gen_len}, {gen_len}), "
+                f"got {attn_gen.shape}. Skipping attention for this example."
+            )
+            br.attention = None
+            continue
+        
+        br.attention = attn_gen
+    
     return results
 
 
@@ -430,12 +528,22 @@ def compute_semantic_classes_entail(
             fwd_ent = []
             for start in range(0, len(pairs_ij), nli_batch_size):
                 batch_pairs = pairs_ij[start:start + nli_batch_size]
+                first_texts = [texts[a] for a, _ in batch_pairs]
+                second_texts = [texts[b] for _, b in batch_pairs]
                 encoded = deberta_tok.batch_encode_plus(
-                    [(texts[a], texts[b]) for a, b in batch_pairs],
-                    padding=True, return_tensors="pt", truncation=True,
-                    truncation_strategy='longest_first', return_overflowing_tokens=False,
-                    max_length=512,
-                ).to(device)
+                    list(zip(first_texts, second_texts)),
+                    padding=True,
+                    return_tensors="pt",
+                    truncation=False,
+                )
+                max_len = 2048
+                if encoded["input_ids"].shape[1] > max_len:
+                    encoded["input_ids"] = encoded["input_ids"][:, :max_len]
+                    if "attention_mask" in encoded:
+                        encoded["attention_mask"] = encoded["attention_mask"][:, :max_len]
+                    if "token_type_ids" in encoded:
+                        encoded["token_type_ids"] = encoded["token_type_ids"][:, :max_len]
+                encoded = encoded.to(device)
                 with torch.no_grad():
                     logits = deberta(**encoded).logits
                 probs = softmax(logits)
@@ -478,13 +586,19 @@ def compute_metrics(
     bert_scorer: Optional[BertScoreMetric],
     auroc_threshold: float,
     extra_stats: Optional[Dict[str, Any]] = None,
+    compute_attention_score: bool = True,
+    attention_score_layer: Optional[int] = None,
+    compute_prr: bool = True,
+    compute_auroc: bool = True,
+    compute_ece: bool = True,
+    compute_semantic_entropy: bool = True,
 ) -> Dict[str, Optional[float]]:
     """Compute quality, PRR, AUROC **and** ECE metrics.
 
     ECE is computed for three uncertainty estimators:
       * Perplexity  – always available (uses greedy_log_likelihoods).
-      * Focus        – requires greedy_log_probs, greedy_tokens,
-                       attention_all, tokenizer in *extra_stats*.
+      * AttentionScore        – requires greedy_log_probs, greedy_tokens,
+                       forwardpass_attention_weights, tokenizer in *extra_stats*.
       * SemanticEntropy – requires sample_log_probs, sample_texts,
                           semantic_classes_entail in *extra_stats*.
 
@@ -518,69 +632,79 @@ def compute_metrics(
     ue = Perplexity()(stats)
 
     # PRR
-    prr_metric = PredictionRejectionArea()
-    target = quality.tolist()
-    try:
-        prr_val = float(prr_metric(ue.tolist(), target))
-    except Exception:
-        prr_val = None
-
+    prr_val = None
     prr_norm = None
-    if prr_val is not None:
+    if compute_prr:
+        prr_metric = PredictionRejectionArea()
+        target = quality.tolist()
         try:
-            oracle_prr = float(prr_metric((-quality).tolist(), target))
-            random_prr = get_random_scores(prr_metric, target)
-            prr_norm = float(normalize_metric(prr_val, oracle_prr, random_prr))
+            prr_val = float(prr_metric(ue.tolist(), target))
         except Exception:
-            pass
+            prr_val = None
+
+        if prr_val is not None:
+            try:
+                oracle_prr = float(prr_metric((-quality).tolist(), target))
+                random_prr = get_random_scores(prr_metric, target)
+                prr_norm = float(normalize_metric(prr_val, oracle_prr, random_prr))
+            except Exception:
+                pass
 
     # AUROC
-    binary = (quality >= auroc_threshold).astype(float) if quality_metric == "bertscore" else quality
-    if len(set(binary.tolist())) < 2:
-        auroc_val = None
-    else:
-        try:
-            auroc_val = float(ROCAUC()((-ue).tolist(), binary.tolist()))
-        except Exception:
+    auroc_val = None
+    if compute_auroc:
+        binary = (quality >= auroc_threshold).astype(float) if quality_metric == "bertscore" else quality
+        if len(set(binary.tolist())) < 2:
             auroc_val = None
+        else:
+            try:
+                auroc_val = float(ROCAUC()((-ue).tolist(), binary.tolist()))
+            except Exception as e:
+                import logging
+                logging.warning(f"AUROC computation failed: {e}")
+                auroc_val = None
+    else:
+        binary = (quality >= auroc_threshold).astype(float) if quality_metric == "bertscore" else quality
 
     # ── ECE (Expected Calibration Error) ─────────────────────────────────
-    ece_metric = ECE(normalize=True)
+    ece_metric = ECE(normalize=True) if compute_ece else None
     binary_ece = binary  # same binarised quality signal used for AUROC
 
     # ECE – Perplexity (always available)
-    try:
-        ece_perplexity = float(ece_metric(ue.tolist(), binary_ece.tolist()))
-    except Exception:
-        ece_perplexity = None
-
-    # ECE – Focus
-    _focus_keys = {"greedy_log_probs", "greedy_tokens", "attention_all", "tokenizer"}
-    ece_focus: Optional[float] = None
-    if _FOCUS_AVAILABLE and _focus_keys.issubset(stats):
+    ece_perplexity = None
+    if compute_ece:
         try:
-            focus_est = Focus(
-                gamma=0.5,
-                p=0.1,
-                model_name=str(stats.get("model_name", "")),
-                path="/tmp/focus_idf.pkl",
-                idf_dataset="carlosejimenez/wikitext__wikitext-2-raw-v1",
-                trust_remote_code=False,
-                idf_seed=42,
-                idf_dataset_size=1000,
-                spacy_path="en_core_web_sm",
-            )
-            focus_ue = focus_est(stats)
-            ece_focus = float(ece_metric(focus_ue.tolist(), binary_ece.tolist()))
+            ece_perplexity = float(ece_metric(ue.tolist(), binary_ece.tolist()))
         except Exception as e:
             import logging
-            logging.warning(f"Focus ECE computation failed: {e}")
-            ece_focus = None
+            logging.warning(f"Perplexity ECE computation failed: {e}")
+            ece_perplexity = None
+
+    # ECE – AttentionScore
+    _attention_score_keys = {"greedy_tokens", "forwardpass_attention_weights"}
+    ece_attention_score: Optional[float] = None
+    if compute_attention_score and _ATTENTIONSCORE_AVAILABLE and _attention_score_keys.issubset(stats):
+        # AttentionScore operates on input attention patterns regardless of output length.
+        # Skip the word-count check as it was overly restrictive for short-answer datasets.
+        try:
+            # Use pre-computed layer to avoid accessing deleted model object
+            attention_score_est = AttentionScore(layer=attention_score_layer)
+            attention_score_ue = attention_score_est(stats)
+            if np.all(np.isnan(attention_score_ue)):
+                import logging
+                logging.warning("AttentionScore produced all-NaN scores; setting ECE-AttentionScore to None.")
+                ece_attention_score = None
+            else:
+                ece_attention_score = float(ece_metric(attention_score_ue.tolist(), binary_ece.tolist()))
+        except Exception as e:
+            import logging
+            logging.warning(f"AttentionScore ECE computation failed: {e}")
+            ece_attention_score = None
 
     # ECE – Semantic Entropy
     _se_keys = {"sample_log_probs", "sample_texts", "semantic_classes_entail"}
     ece_semantic_entropy: Optional[float] = None
-    if _SE_AVAILABLE and _se_keys.issubset(stats):
+    if compute_semantic_entropy and _SE_AVAILABLE and _se_keys.issubset(stats):
         try:
             se_ue = SemanticEntropy()(stats)
             ece_semantic_entropy = float(ece_metric(se_ue.tolist(), binary_ece.tolist()))
@@ -596,7 +720,7 @@ def compute_metrics(
         "prr_norm": prr_norm,
         "auroc": auroc_val,
         "ece_perplexity": ece_perplexity,
-        "ece_focus": ece_focus,
+        "ece_attention_score": ece_attention_score,
         "ece_semantic_entropy": ece_semantic_entropy,
     }
 
@@ -665,6 +789,8 @@ def parse_args() -> argparse.Namespace:
                    help="Sampling temperature (overrides config).")
     p.add_argument("--top-p", type=float, default=None,
                    help="Top-p nucleus sampling (overrides config).")
+    p.add_argument("--seed", type=int, default=42,
+                   help="Random seed for reproducibility (Python/NumPy/Torch).")
     # ── evaluation settings ──
     p.add_argument("--quality-metric", choices=QUALITY_METRICS, default="accuracy",
                    help="Quality metric: 'accuracy' (exact-match) or 'bertscore'.")
@@ -677,13 +803,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--digits", type=int, default=4)
     p.add_argument("--output", type=str, default=None,
                    help="Write result table to file.")
-    # ── Focus ECE collection flags ──
+    # ── AttentionScore ECE collection flags ──
     p.add_argument("--full-logprobs", action="store_true", default=False,
                    help="Collect full-vocabulary log-probs for every generated token "
-                        "(required for Focus ECE).")
+                        "(memory-heavy; not required for AttentionScore ECE).")
     p.add_argument("--collect-attention", action="store_true", default=False,
                    help="Collect attention maps via a separate forward pass "
-                        "(required for Focus ECE).")
+                        "(required for AttentionScore ECE).")
     # ── Semantic Entropy ECE collection flags ──
     p.add_argument("--num-samples", type=int, default=1,
                    help="Number of sampled generations per input. Values > 1 enable "
@@ -691,11 +817,43 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--nli-model", type=str, default="microsoft/deberta-large-mnli",
                    help="NLI model for semantic clustering (default: "
                         "microsoft/deberta-large-mnli).")
+    # ── selective metric computation flags ──
+    p.add_argument("--attention-score", action="store_true", default=True,
+                   help="Compute AttentionScore ECE (default: True).")
+    p.add_argument("--no-attention-score", dest="attention_score", action="store_false",
+                   help="Skip AttentionScore ECE computation.")
+    p.add_argument("--prr", action="store_true", default=True,
+                   help="Compute PRR metric (default: True).")
+    p.add_argument("--no-prr", dest="prr", action="store_false",
+                   help="Skip PRR metric computation.")
+    p.add_argument("--auroc", action="store_true", default=True,
+                   help="Compute AUROC metric (default: True).")
+    p.add_argument("--no-auroc", dest="auroc", action="store_false",
+                   help="Skip AUROC metric computation.")
+    p.add_argument("--ece", action="store_true", default=True,
+                   help="Compute ECE (Perplexity) metric (default: True).")
+    p.add_argument("--no-ece", dest="ece", action="store_false",
+                   help="Skip ECE (Perplexity) metric computation.")
+    p.add_argument("--semantic-entropy", action="store_true", default=True,
+                   help="Compute Semantic Entropy ECE (default: True).")
+    p.add_argument("--no-semantic-entropy", dest="semantic_entropy", action="store_false",
+                   help="Skip Semantic Entropy ECE computation.")
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+
+    # ── reproducibility ──
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    print(f"Seed set to {args.seed}.", file=sys.stderr)
 
     # ── load configs from YAML files ──
     ds_cfg, ds_model_overrides = load_dataset_config(args.dataset)
@@ -719,12 +877,24 @@ def main() -> None:
     # ── load model ──
     print(f"Loading model {model_name} ...", file=sys.stderr)
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_name,
+    
+    load_kwargs: Dict[str, Any] = dict(
         trust_remote_code=True,
         torch_dtype=resolve_dtype(dtype),
         device_map="auto",
     )
+    if args.collect_attention:
+        config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
+        config.sliding_window = None
+        load_kwargs["config"] = config
+        load_kwargs["attn_implementation"] = "eager"
+        # bfloat16 avoids the NaN issues that float16 has with attention output
+        if load_kwargs["torch_dtype"] == torch.float16:
+            print("NOTE: Switching to bfloat16 for reliable attention collection.",
+                  file=sys.stderr)
+            load_kwargs["torch_dtype"] = torch.bfloat16
+
+    model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
     model.eval()
     print(f"Model loaded on {model.device}.", file=sys.stderr)
 
@@ -740,13 +910,13 @@ def main() -> None:
     tokenizer.padding_side = "left"
 
     batch_size = args.batch_size
-    want_focus = args.full_logprobs and args.collect_attention
+    want_attention_score = args.attention_score and args.collect_attention
     want_se = args.num_samples > 1
 
-    if want_focus and not _FOCUS_AVAILABLE:
-        print("WARNING: --full-logprobs / --collect-attention set but Focus "
-              "estimator could not be imported (missing spacy?). "
-              "ECE-Focus will be None.", file=sys.stderr)
+    if want_attention_score and not _ATTENTIONSCORE_AVAILABLE:
+        print("WARNING: --collect-attention set but AttentionScore "
+              "estimator could not be imported. "
+              "ECE-AttentionScore will be None.", file=sys.stderr)
     if want_se and not _SE_AVAILABLE:
         print("WARNING: --num-samples > 1 set but SemanticEntropy estimator "
               "could not be imported. ECE-SemanticEntropy will be None.",
@@ -761,7 +931,7 @@ def main() -> None:
     golds: List[str] = []
     log_likelihoods: List[List[float]] = []
 
-    # Focus-related accumulators (per example)
+    # AttentionScore-related accumulators (per example)
     all_greedy_log_probs: List[Optional[np.ndarray]] = []   # (seq, vocab)
     all_greedy_tokens: List[Optional[List[int]]] = []
     all_attention: List[Optional[np.ndarray]] = []
@@ -780,6 +950,7 @@ def main() -> None:
 
     # ── greedy generation (+ optional full logprobs / attention) ──
     n_batches = math.ceil(len(all_prompts) / batch_size)
+    print(f"Model loaded on {model.device}.", file=sys.stderr)
     for batch_idx in tqdm(range(n_batches), desc=f"Generating ({args.dataset})"):
         start = batch_idx * batch_size
         end = min(start + batch_size, len(all_prompts))
@@ -822,6 +993,13 @@ def main() -> None:
         all_sample_texts = se_sample_texts
         all_sample_log_probs = se_sample_lps
 
+    # ── Compute AttentionScore layer before model deletion ──
+    attention_score_layer = None
+    if _ATTENTIONSCORE_AVAILABLE and want_attention_score:
+        # We store exactly one attention layer in _attach_attention_maps,
+        # therefore AttentionScore should read layer 0.
+        attention_score_layer = 0
+
     # ── free GPU memory before BERTScore / NLI ──
     print("Generation done. Freeing GPU memory...", file=sys.stderr)
     del model
@@ -833,23 +1011,23 @@ def main() -> None:
         print("Loading BERTScore model...", file=sys.stderr)
         bert_scorer = BertScoreMetric(lang=args.bertscore_lang)
 
-    # ── build extra_stats for Focus / Semantic Entropy ECE ──
+    # ── build extra_stats for AttentionScore / Semantic Entropy ECE ──
     extra_stats: Dict[str, Any] = {}
 
-    # Focus stats
-    if want_focus and all(x is not None for x in all_greedy_log_probs):
-        extra_stats["greedy_log_probs"] = all_greedy_log_probs
+    # AttentionScore stats
+    # Collect data even if some examples are None; compute_metrics will handle gracefully
+    if want_attention_score and any(x is not None for x in all_attention):
         extra_stats["greedy_tokens"] = [
-            np.array(t, dtype=np.int64) for t in all_greedy_tokens
+            np.array(t, dtype=np.int64) if t is not None else None for t in all_greedy_tokens
         ]
-        extra_stats["attention_all"] = all_attention
-        extra_stats["tokenizer"] = tokenizer
-        extra_stats["model_name"] = model_name
-        print("Focus ECE statistics collected.", file=sys.stderr)
-    elif want_focus:
-        print("WARNING: some Focus statistics are missing (None). "
-              "ECE-Focus will be None.", file=sys.stderr)
-
+        extra_stats["forwardpass_attention_weights"] = all_attention
+        valid_count = sum(1 for x in all_attention if x is not None)
+        print(f"AttentionScore ECE statistics collected ({valid_count}/{len(all_attention)} valid).", file=sys.stderr)
+    elif want_attention_score:
+        print("WARNING: AttentionScore statistics not collected "
+              "(missing --collect-attention flag). "
+              "ECE-AttentionScore will be None.", file=sys.stderr)
+    
     # Semantic Entropy stats
     if want_se and all_sample_texts:
         extra_stats["sample_texts"] = all_sample_texts
@@ -881,19 +1059,25 @@ def main() -> None:
         preds, golds, log_likelihoods,
         args.quality_metric, bert_scorer, args.auroc_threshold,
         extra_stats=extra_stats if extra_stats else None,
+        compute_attention_score=args.attention_score,
+        attention_score_layer=attention_score_layer,
+        compute_prr=args.prr,
+        compute_auroc=args.auroc,
+        compute_ece=args.ece,
+        compute_semantic_entropy=args.semantic_entropy,
     )
 
     # ── build table ──
     d = args.digits
     headers = ["Model", "Dataset", "Quality", "N", "Accuracy", "MeanQuality",
                "PRR", "PRR_norm", "AUROC",
-               "ECE_Perplexity", "ECE_Focus", "ECE_SemEntropy"]
+               "ECE_Perplexity", "ECE_AttentionScore", "ECE_SemEntropy"]
     rows = [[
         model_name, args.dataset, args.quality_metric, str(len(preds)),
         _fmt(m.get("accuracy"), d), _fmt(m.get("mean_quality"), d),
         _fmt(m.get("prr"), d), _fmt(m.get("prr_norm"), d), _fmt(m.get("auroc"), d),
         _fmt(m.get("ece_perplexity"), d),
-        _fmt(m.get("ece_focus"), d),
+        _fmt(m.get("ece_attention_score"), d),
         _fmt(m.get("ece_semantic_entropy"), d),
     ]]
 
@@ -907,7 +1091,7 @@ def main() -> None:
     print(f"  PRR_norm: {_fmt(m.get('prr_norm'), 4)}", file=sys.stderr)
     print(f"  AUROC:    {_fmt(m.get('auroc'), 4)}", file=sys.stderr)
     print(f"  ECE(Perplexity):      {_fmt(m.get('ece_perplexity'), 4)}", file=sys.stderr)
-    print(f"  ECE(Focus):           {_fmt(m.get('ece_focus'), 4)}", file=sys.stderr)
+    print(f"  ECE(AttentionScore):           {_fmt(m.get('ece_attention_score'), 4)}", file=sys.stderr)
     print(f"  ECE(SemanticEntropy): {_fmt(m.get('ece_semantic_entropy'), 4)}", file=sys.stderr)
     print(file=sys.stderr)
 
