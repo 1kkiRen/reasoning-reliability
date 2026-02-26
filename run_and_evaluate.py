@@ -48,18 +48,6 @@ try:
 except Exception:
     _ATTENTIONSCORE_AVAILABLE = False
 
-try:
-    from lm_polygraph.estimators.semantic_entropy import SemanticEntropy
-    _SE_AVAILABLE = True
-except Exception:
-    _SE_AVAILABLE = False
-
-try:
-    from lm_polygraph.utils.deberta import Deberta
-    _DEBERTA_AVAILABLE = True
-except Exception:
-    _DEBERTA_AVAILABLE = False
-
 
 # ── config loading ─────────────────────────────────────────────────────────
 from config_loader import (
@@ -184,7 +172,6 @@ class BatchResult:
     text: str
     log_probs: List[float]
     token_ids: Optional[List[int]] = None
-    full_log_probs: Optional[np.ndarray] = None   # (seq_len, vocab_size)
     attention: Optional[np.ndarray] = None          # aggregated attention map
 
 
@@ -197,7 +184,6 @@ def generate_batch(
     temperature: float,
     top_p: float,
     *,
-    full_logprobs: bool = False,
     collect_attention: bool = False,
 ) -> List[BatchResult]:
     """
@@ -205,8 +191,6 @@ def generate_batch(
     Returns list of BatchResult.
 
     Extra keyword arguments:
-        full_logprobs   – if True, store full-vocabulary log-probs per token
-                          (needed for AttentionScore ECE).
         collect_attention – if True, perform a separate forward pass over the
                            generated sequence to capture attention maps
                            (needed for AttentionScore ECE).
@@ -255,7 +239,6 @@ def generate_batch(
         generated_text = tokenizer.decode(gen_list, skip_special_tokens=True)
 
         log_probs: List[float] = []
-        full_lp_rows: List[np.ndarray] = []  # only populated when full_logprobs=True
         for step_idx, token_id in enumerate(gen_list):
             if step_idx < len(scores):
                 logits = scores[step_idx][i].to(torch.float32)
@@ -264,8 +247,6 @@ def generate_batch(
                     lp = float(log_softmax[token_id].item())
                 else:
                     lp = -30.0
-                if full_logprobs:
-                    full_lp_rows.append(log_softmax.cpu().numpy())
             else:
                 lp = -30.0
             log_probs.append(lp)
@@ -273,8 +254,7 @@ def generate_batch(
         br = BatchResult(
             text=generated_text,
             log_probs=log_probs,
-            token_ids=gen_list if (full_logprobs or collect_attention) else None,
-            full_log_probs=np.stack(full_lp_rows, axis=0) if full_lp_rows else None,
+            token_ids=gen_list if collect_attention else None,
         )
         results.append(br)
 
@@ -412,171 +392,6 @@ def _attach_attention_maps(
     return results
 
 
-def generate_samples(
-    model: Any,
-    tokenizer: Any,
-    prompts: List[str],
-    max_tokens: int,
-    num_samples: int,
-    temperature: float,
-    top_p: float,
-) -> Tuple[List[List[str]], List[List[float]]]:
-    """Generate *num_samples* sampled completions per prompt.
-
-    Returns:
-        sample_texts  – list (len=batch) of lists (len=num_samples) of strings.
-        sample_log_probs – list (len=batch) of lists (len=num_samples) of floats
-                           (mean log-prob of each sample).
-    """
-    all_texts: List[List[str]] = [[] for _ in prompts]
-    all_lps: List[List[float]] = [[] for _ in prompts]
-
-    # Apply chat template if available (for Instruct models like Qwen2.5-Math-Instruct)
-    if hasattr(tokenizer, 'apply_chat_template') and tokenizer.chat_template is not None:
-        formatted_prompts = [
-            tokenizer.apply_chat_template(
-                [{"role": "user", "content": prompt}],
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-            for prompt in prompts
-        ]
-    else:
-        formatted_prompts = prompts
-
-    inputs = tokenizer(
-        formatted_prompts, return_tensors="pt", padding=True, truncation=False,
-    ).to(model.device)
-    pad_id = tokenizer.pad_token_id
-
-    for _ in range(num_samples):
-        with torch.no_grad():
-            outputs = model.generate(
-                **inputs,
-                max_new_tokens=max_tokens,
-                do_sample=True,
-                temperature=temperature,
-                top_p=top_p,
-                return_dict_in_generate=True,
-                output_scores=True,
-            )
-        scores = outputs.scores or []
-        input_len = inputs["input_ids"].shape[1]
-
-        for i in range(len(prompts)):
-            gen_ids = outputs.sequences[i][input_len:].tolist()
-            while gen_ids and gen_ids[-1] == pad_id:
-                gen_ids.pop()
-            text = tokenizer.decode(gen_ids, skip_special_tokens=True)
-            all_texts[i].append(text)
-
-            # mean log-prob for this sample
-            lps: List[float] = []
-            for step_idx, token_id in enumerate(gen_ids):
-                if step_idx < len(scores):
-                    logits = scores[step_idx][i].to(torch.float32)
-                    log_softmax = logits - torch.logsumexp(logits, dim=0)
-                    if 0 <= token_id < logits.numel():
-                        lps.append(float(log_softmax[token_id].item()))
-                    else:
-                        lps.append(-30.0)
-                else:
-                    lps.append(-30.0)
-            mean_lp = float(np.mean(lps)) if lps else -30.0
-            all_lps[i].append(mean_lp)
-
-    return all_texts, all_lps
-
-
-# ── semantic clustering helpers ────────────────────────────────────────────
-def compute_semantic_classes_entail(
-    sample_texts: List[List[str]],
-    nli_model: Any,
-    nli_batch_size: int = 10,
-) -> Dict[str, Any]:
-    """Cluster sampled texts per input into semantic equivalence classes
-    using a DeBERTa NLI model.
-
-    Returns a dict with ``class_to_sample`` and ``sample_to_class`` – the
-    same structure that :class:`SemanticEntropy` expects under the key
-    ``semantic_classes_entail``.
-    """
-    import torch.nn as nn
-
-    deberta = nli_model.deberta
-    deberta_tok = nli_model.deberta_tokenizer
-    device = nli_model.device
-    ent_id = deberta.config.label2id["ENTAILMENT"]
-    softmax = nn.Softmax(dim=1)
-
-    sample_to_class: Dict[int, Dict[int, int]] = {}
-    class_to_sample: Dict[int, List[List[int]]] = {}
-
-    for idx, texts in enumerate(sample_texts):
-        n = len(texts)
-        # Build pairwise entailment matrix (n x n boolean)
-        is_entail = np.zeros((n, n), dtype=bool)
-        np.fill_diagonal(is_entail, True)
-        pairs_ij: List[Tuple[int, int]] = []
-        for ii in range(n):
-            for jj in range(n):
-                if ii != jj:
-                    pairs_ij.append((ii, jj))
-
-        if pairs_ij:
-            # Batched NLI
-            fwd_ent = []
-            for start in range(0, len(pairs_ij), nli_batch_size):
-                batch_pairs = pairs_ij[start:start + nli_batch_size]
-                first_texts = [texts[a] for a, _ in batch_pairs]
-                second_texts = [texts[b] for _, b in batch_pairs]
-                encoded = deberta_tok.batch_encode_plus(
-                    list(zip(first_texts, second_texts)),
-                    padding=True,
-                    return_tensors="pt",
-                    truncation=False,
-                )
-                max_len = 2048
-                if encoded["input_ids"].shape[1] > max_len:
-                    encoded["input_ids"] = encoded["input_ids"][:, :max_len]
-                    if "attention_mask" in encoded:
-                        encoded["attention_mask"] = encoded["attention_mask"][:, :max_len]
-                    if "token_type_ids" in encoded:
-                        encoded["token_type_ids"] = encoded["token_type_ids"][:, :max_len]
-                encoded = encoded.to(device)
-                with torch.no_grad():
-                    logits = deberta(**encoded).logits
-                probs = softmax(logits)
-                fwd_ent.extend((probs[:, ent_id] > 0.5).cpu().tolist())
-
-            for k, (ii, jj) in enumerate(pairs_ij):
-                is_entail[ii, jj] = fwd_ent[k]
-
-        # Greedy clustering: assign samples to classes via bidirectional entailment.
-        s2c: Dict[int, int] = {0: 0}
-        c2s: List[List[int]] = [[0]]
-        for i in range(1, n):
-            assigned = False
-            for cid in range(len(c2s)):
-                rep = c2s[cid][0]
-                if is_entail[rep, i] and is_entail[i, rep]:
-                    c2s[cid].append(i)
-                    s2c[i] = cid
-                    assigned = True
-                    break
-            if not assigned:
-                s2c[i] = len(c2s)
-                c2s.append([i])
-
-        sample_to_class[idx] = s2c
-        class_to_sample[idx] = c2s
-
-    return {
-        "sample_to_class": sample_to_class,
-        "class_to_sample": class_to_sample,
-    }
-
-
 # ── metric computation (lm-polygraph) ─────────────────────────────────────
 def compute_metrics(
     preds: List[str],
@@ -591,16 +406,13 @@ def compute_metrics(
     compute_prr: bool = True,
     compute_auroc: bool = True,
     compute_ece: bool = True,
-    compute_semantic_entropy: bool = True,
 ) -> Dict[str, Optional[float]]:
     """Compute quality, PRR, AUROC **and** ECE metrics.
 
-    ECE is computed for three uncertainty estimators:
+    ECE is computed for two uncertainty estimators:
       * Perplexity  – always available (uses greedy_log_likelihoods).
       * AttentionScore        – requires greedy_log_probs, greedy_tokens,
                        forwardpass_attention_weights, tokenizer in *extra_stats*.
-      * SemanticEntropy – requires sample_log_probs, sample_texts,
-                          semantic_classes_entail in *extra_stats*.
 
     If the required statistics are missing the corresponding ECE value
     is returned as ``None``.
@@ -701,18 +513,6 @@ def compute_metrics(
             logging.warning(f"AttentionScore ECE computation failed: {e}")
             ece_attention_score = None
 
-    # ECE – Semantic Entropy
-    _se_keys = {"sample_log_probs", "sample_texts", "semantic_classes_entail"}
-    ece_semantic_entropy: Optional[float] = None
-    if compute_semantic_entropy and _SE_AVAILABLE and _se_keys.issubset(stats):
-        try:
-            se_ue = SemanticEntropy()(stats)
-            ece_semantic_entropy = float(ece_metric(se_ue.tolist(), binary_ece.tolist()))
-        except Exception as e:
-            import logging
-            logging.warning(f"Semantic Entropy ECE computation failed: {e}")
-            ece_semantic_entropy = None
-
     return {
         "accuracy": accuracy,
         "mean_quality": mean_quality,
@@ -721,7 +521,6 @@ def compute_metrics(
         "auroc": auroc_val,
         "ece_perplexity": ece_perplexity,
         "ece_attention_score": ece_attention_score,
-        "ece_semantic_entropy": ece_semantic_entropy,
     }
 
 
@@ -803,20 +602,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--digits", type=int, default=4)
     p.add_argument("--output", type=str, default=None,
                    help="Write result table to file.")
-    # ── AttentionScore ECE collection flags ──
-    p.add_argument("--full-logprobs", action="store_true", default=False,
-                   help="Collect full-vocabulary log-probs for every generated token "
-                        "(memory-heavy; not required for AttentionScore ECE).")
+        # ── AttentionScore ECE collection flags ──
     p.add_argument("--collect-attention", action="store_true", default=False,
                    help="Collect attention maps via a separate forward pass "
                         "(required for AttentionScore ECE).")
-    # ── Semantic Entropy ECE collection flags ──
-    p.add_argument("--num-samples", type=int, default=1,
-                   help="Number of sampled generations per input. Values > 1 enable "
-                        "Semantic Entropy ECE (default: 1 = greedy only).")
-    p.add_argument("--nli-model", type=str, default="microsoft/deberta-large-mnli",
-                   help="NLI model for semantic clustering (default: "
-                        "microsoft/deberta-large-mnli).")
     # ── selective metric computation flags ──
     p.add_argument("--attention-score", action="store_true", default=True,
                    help="Compute AttentionScore ECE (default: True).")
@@ -834,10 +623,6 @@ def parse_args() -> argparse.Namespace:
                    help="Compute ECE (Perplexity) metric (default: True).")
     p.add_argument("--no-ece", dest="ece", action="store_false",
                    help="Skip ECE (Perplexity) metric computation.")
-    p.add_argument("--semantic-entropy", action="store_true", default=True,
-                   help="Compute Semantic Entropy ECE (default: True).")
-    p.add_argument("--no-semantic-entropy", dest="semantic_entropy", action="store_false",
-                   help="Skip Semantic Entropy ECE computation.")
     return p.parse_args()
 
 
@@ -911,20 +696,11 @@ def main() -> None:
 
     batch_size = args.batch_size
     want_attention_score = args.attention_score and args.collect_attention
-    want_se = args.num_samples > 1
 
     if want_attention_score and not _ATTENTIONSCORE_AVAILABLE:
         print("WARNING: --collect-attention set but AttentionScore "
               "estimator could not be imported. "
               "ECE-AttentionScore will be None.", file=sys.stderr)
-    if want_se and not _SE_AVAILABLE:
-        print("WARNING: --num-samples > 1 set but SemanticEntropy estimator "
-              "could not be imported. ECE-SemanticEntropy will be None.",
-              file=sys.stderr)
-    if want_se and not _DEBERTA_AVAILABLE:
-        print("WARNING: --num-samples > 1 set but lm_polygraph.utils.deberta "
-              "could not be imported. Semantic clustering will be skipped.",
-              file=sys.stderr)
 
     # ── generate + collect ──
     preds: List[str] = []
@@ -932,13 +708,8 @@ def main() -> None:
     log_likelihoods: List[List[float]] = []
 
     # AttentionScore-related accumulators (per example)
-    all_greedy_log_probs: List[Optional[np.ndarray]] = []   # (seq, vocab)
     all_greedy_tokens: List[Optional[List[int]]] = []
     all_attention: List[Optional[np.ndarray]] = []
-
-    # Semantic Entropy accumulators
-    all_sample_texts: List[List[str]] = []
-    all_sample_log_probs: List[List[float]] = []
 
     # pre-build prompts & golds
     all_prompts: List[str] = []
@@ -959,7 +730,6 @@ def main() -> None:
         batch_results = generate_batch(
             model, tokenizer, batch_prompts, max_tokens,
             do_sample, temperature, top_p,
-            full_logprobs=args.full_logprobs,
             collect_attention=args.collect_attention,
         )
 
@@ -968,30 +738,8 @@ def main() -> None:
             preds.append(pred)
             golds.append(all_golds[start + j])
             log_likelihoods.append(br.log_probs)
-            all_greedy_log_probs.append(br.full_log_probs)
             all_greedy_tokens.append(br.token_ids)
             all_attention.append(br.attention)
-
-    # ── sampled generation (for Semantic Entropy) ──
-    if want_se:
-        se_temperature = temperature if temperature > 0 else 0.7
-        print(f"Generating {args.num_samples} samples per input for "
-              f"Semantic Entropy...", file=sys.stderr)
-        se_sample_texts: List[List[str]] = [[] for _ in all_prompts]
-        se_sample_lps: List[List[float]] = [[] for _ in all_prompts]
-        for batch_idx in tqdm(range(n_batches), desc="Sampling"):
-            start = batch_idx * batch_size
-            end = min(start + batch_size, len(all_prompts))
-            batch_prompts = all_prompts[start:end]
-            s_texts, s_lps = generate_samples(
-                model, tokenizer, batch_prompts, max_tokens,
-                args.num_samples, se_temperature, top_p,
-            )
-            for j in range(len(batch_prompts)):
-                se_sample_texts[start + j] = s_texts[j]
-                se_sample_lps[start + j] = s_lps[j]
-        all_sample_texts = se_sample_texts
-        all_sample_log_probs = se_sample_lps
 
     # ── Compute AttentionScore layer before model deletion ──
     attention_score_layer = None
@@ -1000,7 +748,7 @@ def main() -> None:
         # therefore AttentionScore should read layer 0.
         attention_score_layer = 0
 
-    # ── free GPU memory before BERTScore / NLI ──
+    # ── free GPU memory before BERTScore ──
     print("Generation done. Freeing GPU memory...", file=sys.stderr)
     del model
     torch.cuda.empty_cache()
@@ -1011,7 +759,7 @@ def main() -> None:
         print("Loading BERTScore model...", file=sys.stderr)
         bert_scorer = BertScoreMetric(lang=args.bertscore_lang)
 
-    # ── build extra_stats for AttentionScore / Semantic Entropy ECE ──
+    # ── build extra_stats for AttentionScore ECE ──
     extra_stats: Dict[str, Any] = {}
 
     # AttentionScore stats
@@ -1027,31 +775,6 @@ def main() -> None:
         print("WARNING: AttentionScore statistics not collected "
               "(missing --collect-attention flag). "
               "ECE-AttentionScore will be None.", file=sys.stderr)
-    
-    # Semantic Entropy stats
-    if want_se and all_sample_texts:
-        extra_stats["sample_texts"] = all_sample_texts
-        extra_stats["sample_log_probs"] = all_sample_log_probs
-        # Compute semantic clustering via NLI
-        if _DEBERTA_AVAILABLE:
-            print("Loading NLI model for semantic clustering...", file=sys.stderr)
-            try:
-                nli = Deberta(deberta_path=args.nli_model, batch_size=10)
-                print("Computing semantic classes...", file=sys.stderr)
-                sem_classes = compute_semantic_classes_entail(
-                    all_sample_texts, nli, nli_batch_size=10,
-                )
-                extra_stats["semantic_classes_entail"] = sem_classes
-                print("Semantic Entropy ECE statistics collected.", file=sys.stderr)
-                # free NLI model memory
-                del nli
-                torch.cuda.empty_cache()
-            except Exception as e:
-                print(f"WARNING: semantic clustering failed: {e}", file=sys.stderr)
-        else:
-            print("WARNING: Deberta not available – skipping semantic "
-                  "clustering. ECE-SemanticEntropy will be None.",
-                  file=sys.stderr)
 
     # ── compute metrics ──
     print("Computing metrics...", file=sys.stderr)
@@ -1064,21 +787,19 @@ def main() -> None:
         compute_prr=args.prr,
         compute_auroc=args.auroc,
         compute_ece=args.ece,
-        compute_semantic_entropy=args.semantic_entropy,
     )
 
     # ── build table ──
     d = args.digits
     headers = ["Model", "Dataset", "Quality", "N", "Accuracy", "MeanQuality",
                "PRR", "PRR_norm", "AUROC",
-               "ECE_Perplexity", "ECE_AttentionScore", "ECE_SemEntropy"]
+               "ECE_Perplexity", "ECE_AttentionScore"]
     rows = [[
         model_name, args.dataset, args.quality_metric, str(len(preds)),
         _fmt(m.get("accuracy"), d), _fmt(m.get("mean_quality"), d),
         _fmt(m.get("prr"), d), _fmt(m.get("prr_norm"), d), _fmt(m.get("auroc"), d),
         _fmt(m.get("ece_perplexity"), d),
         _fmt(m.get("ece_attention_score"), d),
-        _fmt(m.get("ece_semantic_entropy"), d),
     ]]
 
     table = render_latex(headers, rows) if args.format == "latex" else render_markdown(headers, rows)
@@ -1092,7 +813,6 @@ def main() -> None:
     print(f"  AUROC:    {_fmt(m.get('auroc'), 4)}", file=sys.stderr)
     print(f"  ECE(Perplexity):      {_fmt(m.get('ece_perplexity'), 4)}", file=sys.stderr)
     print(f"  ECE(AttentionScore):           {_fmt(m.get('ece_attention_score'), 4)}", file=sys.stderr)
-    print(f"  ECE(SemanticEntropy): {_fmt(m.get('ece_semantic_entropy'), 4)}", file=sys.stderr)
     print(file=sys.stderr)
 
     if args.output:
