@@ -1,0 +1,320 @@
+"""
+Text generation helpers: single-example and batched generation with
+optional attention-map collection.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import sys
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+
+# ── dtype helper ───────────────────────────────────────────────────────────
+
+def resolve_dtype(value: Optional[str]) -> torch.dtype:
+    if not value:
+        return torch.float16
+    v = str(value).lower()
+    if v in {"bfloat16", "bf16"}:
+        return torch.bfloat16
+    if v in {"float32", "fp32"}:
+        return torch.float32
+    return torch.float16
+
+
+# ── result container ───────────────────────────────────────────────────────
+
+@dataclass
+class BatchResult:
+    """Result of a single generation for one prompt."""
+    text: str
+    log_probs: List[float]
+    token_ids: Optional[List[int]] = None
+    attention: Optional[np.ndarray] = None  # aggregated attention map
+
+
+# ── single-example generation ──────────────────────────────────────────────
+
+def generate_one(
+    model: Any,
+    tokenizer: Any,
+    prompt: str,
+    max_tokens: int,
+    do_sample: bool,
+    temperature: float,
+    top_p: float,
+) -> Tuple[str, List[float]]:
+    """Generate text and return ``(generated_text, list_of_log_probs)``."""
+    if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template is not None:
+        formatted_prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    else:
+        formatted_prompt = prompt
+
+    inputs = tokenizer(formatted_prompt, return_tensors="pt")
+    input_ids = inputs["input_ids"].to(model.device)
+
+    with torch.no_grad():
+        outputs = model.generate(
+            input_ids=input_ids,
+            max_new_tokens=max_tokens,
+            do_sample=do_sample,
+            temperature=temperature if do_sample else 1.0,
+            top_p=top_p if do_sample else 1.0,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+
+    prompt_len = input_ids.shape[1]
+    generated_ids = outputs.sequences[0][prompt_len:]
+    generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
+
+    scores = outputs.scores or []
+    log_probs: List[float] = []
+    for step_idx, token_id in enumerate(generated_ids.tolist()):
+        if step_idx < len(scores):
+            logits = scores[step_idx].to(torch.float32).squeeze(0)
+            logsumexp = torch.logsumexp(logits, dim=0)
+            if 0 <= token_id < logits.numel():
+                lp = float((logits[token_id] - logsumexp).item())
+            else:
+                lp = -30.0
+        else:
+            lp = -30.0
+        log_probs.append(lp)
+
+    return generated_text, log_probs
+
+
+# ── batched generation ─────────────────────────────────────────────────────
+
+def generate_batch(
+    model: Any,
+    tokenizer: Any,
+    prompts: List[str],
+    max_tokens: int,
+    do_sample: bool,
+    temperature: float,
+    top_p: float,
+    *,
+    collect_attention: bool = False,
+) -> List[BatchResult]:
+    """Batched generation: process *all* prompts in one forward pass.
+
+    If *collect_attention* is ``True``, a separate forward pass captures
+    attention maps (needed for AttentionScore ECE).
+    """
+    if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template is not None:
+        t0 = time.perf_counter()
+        formatted_prompts = [
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for prompt in prompts
+        ]
+        print(f"  [TIMER:gen] chat_template formatting: {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+    else:
+        formatted_prompts = prompts
+
+    t0 = time.perf_counter()
+    inputs = tokenizer(
+        formatted_prompts, return_tensors="pt", padding=True, truncation=False,
+    ).to(model.device)
+    print(f"  [TIMER:gen] tokenization + to(device): {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens=max_tokens,
+            do_sample=do_sample,
+            temperature=temperature if do_sample else 1.0,
+            top_p=top_p if do_sample else 1.0,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+    print(f"  [TIMER:gen] model.generate: {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+
+    t0 = time.perf_counter()
+    scores = outputs.scores or []
+    pad_id = tokenizer.pad_token_id
+    results: List[BatchResult] = []
+
+    for i in range(len(prompts)):
+        input_len = inputs["input_ids"].shape[1]
+        gen_ids = outputs.sequences[i][input_len:]
+
+        gen_list = gen_ids.tolist()
+        while gen_list and gen_list[-1] == pad_id:
+            gen_list.pop()
+
+        generated_text = tokenizer.decode(gen_list, skip_special_tokens=True)
+
+        log_probs: List[float] = []
+        for step_idx, token_id in enumerate(gen_list):
+            if step_idx < len(scores):
+                logits = scores[step_idx][i].to(torch.float32)
+                log_softmax = logits - torch.logsumexp(logits, dim=0)
+                if 0 <= token_id < logits.numel():
+                    lp = float(log_softmax[token_id].item())
+                else:
+                    lp = -30.0
+            else:
+                lp = -30.0
+            log_probs.append(lp)
+
+        br = BatchResult(
+            text=generated_text,
+            log_probs=log_probs,
+            token_ids=gen_list if collect_attention else None,
+        )
+        results.append(br)
+
+    print(f"  [TIMER:gen] log-prob extraction: {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+
+    if collect_attention:
+        t0 = time.perf_counter()
+        results = _attach_attention_maps(model, tokenizer, prompts, results)
+        print(f"  [TIMER:gen] attention collection: {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+
+    return results
+
+
+# ── attention collection (private) ─────────────────────────────────────────
+
+def _attach_attention_maps(
+    model: Any,
+    tokenizer: Any,
+    prompts: List[str],
+    results: List[BatchResult],
+) -> List[BatchResult]:
+    """Forward pass over each (prompt + generation) to capture attention.
+
+    Each example is processed individually to avoid OOM / CUDA errors with
+    long, variable-length sequences on multi-GPU setups.
+    Only the middle attention layer is kept to reduce VRAM.
+    """
+    t_attn_total = time.perf_counter()
+    t_fwd_sum = 0.0
+    t_postprocess_sum = 0.0
+    n_processed = 0
+
+    for idx, br in enumerate(results):
+        if br.token_ids is None or len(br.token_ids) == 0:
+            br.attention = None
+            continue
+
+        full_text = prompts[idx] + br.text
+        enc_full = tokenizer(full_text, return_tensors="pt").to(model.device)
+        enc_prompt = tokenizer(prompts[idx], return_tensors="pt")
+
+        total_len = enc_full["input_ids"].shape[1]
+        prompt_len = enc_prompt["input_ids"].shape[1]
+
+        if prompt_len >= total_len or prompt_len < 0 or total_len <= 0:
+            logging.warning(
+                "Invalid attention dimensions: prompt_len=%d, total_len=%d. Skipping.",
+                prompt_len, total_len,
+            )
+            br.attention = None
+            continue
+
+        gen_len = total_len - prompt_len
+        if gen_len <= 0:
+            logging.warning("Generated length non-positive (%d). Skipping.", gen_len)
+            br.attention = None
+            continue
+
+        logging.debug(
+            "Example %d: total_len=%d, prompt_len=%d, gen_len=%d, token_ids_len=%d",
+            idx, total_len, prompt_len, gen_len, len(br.token_ids),
+        )
+        print(
+            f"[ATTN_DEBUG] Example {idx}: total_len={total_len}, "
+            f"prompt_len={prompt_len}, gen_len={gen_len}, "
+            f"token_ids_len={len(br.token_ids)}",
+            file=sys.stderr,
+        )
+
+        t_fwd = time.perf_counter()
+        with torch.no_grad():
+            fwd = model(**enc_full, output_attentions=True)
+        t_fwd_sum += time.perf_counter() - t_fwd
+
+        t_pp = time.perf_counter()
+        # Take only the middle layer directly — avoids stacking all 28 layers
+        mid_layer_idx = len(fwd.attentions) // 2
+        attn = fwd.attentions[mid_layer_idx][0].cpu().float().numpy()  # (heads, seq, seq)
+        del fwd
+        torch.cuda.empty_cache()
+        attn = attn[np.newaxis, :, :, :].astype(np.float32)  # (1, heads, seq, seq)
+
+        nan_pct = 100 * np.isnan(attn).sum() / attn.size
+        diag_sample = np.diag(attn[0, 0, :, :])
+        diag_valid_pct = 100 * np.sum(~np.isnan(diag_sample) & (diag_sample > 0)) / len(diag_sample)
+        print(
+            f"[ATTN_DEBUG] Attention shape: {attn.shape}, dtype={attn.dtype}, "
+            f"NaN%={nan_pct:.1f}, diag_valid%={diag_valid_pct:.1f}",
+            file=sys.stderr,
+        )
+
+        if diag_valid_pct == 0:
+            logging.warning("Attention diagonal has 0%% valid values. Skipping.")
+            br.attention = None
+            continue
+
+        if attn.shape[2] != total_len or attn.shape[3] != total_len:
+            logging.warning(
+                "Attention shape mismatch: expected (*, *, %d, %d), got %s. Skipping.",
+                total_len, total_len, attn.shape,
+            )
+            br.attention = None
+            continue
+
+        attn_gen = attn[:, :, prompt_len:, prompt_len:].copy()
+
+        gen_diag = np.diag(attn_gen[0, 0, :, :])
+        gen_diag_valid_pct = 100 * np.sum(~np.isnan(gen_diag) & (gen_diag > 0)) / max(len(gen_diag), 1)
+        print(
+            f"[ATTN_DEBUG] Generated attention shape: {attn_gen.shape}, "
+            f"diag_valid%={gen_diag_valid_pct:.1f}, sample={gen_diag[:5]}",
+            file=sys.stderr,
+        )
+
+        if gen_diag_valid_pct == 0:
+            logging.warning("Generated attention diagonal 0%% valid. Skipping.")
+            br.attention = None
+            continue
+
+        if attn_gen.shape[2] != gen_len or attn_gen.shape[3] != gen_len:
+            logging.warning(
+                "Generated attention shape mismatch: expected (*, *, %d, %d), got %s. Skipping.",
+                gen_len, gen_len, attn_gen.shape,
+            )
+            br.attention = None
+            continue
+
+        br.attention = attn_gen
+        t_postprocess_sum += time.perf_counter() - t_pp
+        n_processed += 1
+
+    print(
+        f"  [TIMER:attn] {n_processed} examples: "
+        f"forward={t_fwd_sum:.2f}s, postprocess={t_postprocess_sum:.2f}s, "
+        f"total={time.perf_counter() - t_attn_total:.2f}s",
+        file=sys.stderr,
+    )
+    return results
