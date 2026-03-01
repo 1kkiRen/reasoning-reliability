@@ -1,4 +1,0 @@
-# CUDA_VISIBLE_DEVICES=0,1 && python run_and_evaluate.py --model-config qwen2_5_math_1_5b --dataset gsm8k --quality-metric bertscore --collect-attention --num-samples 5 --output /workspace/qwen2_5_math_1_5b_gsm8k.txt
-CUDA_VISIBLE_DEVICES=0,1 && python run_and_evaluate.py --model-config qwen2_5_math_1_5b --dataset math500 --quality-metric bertscore --collect-attention --num-samples 5 --output /workspace/qwen2_5_math_1_5b_math500.txt
-CUDA_VISIBLE_DEVICES=0,1 && python run_and_evaluate.py --model-config qwen2_5_math_7b --dataset gsm8k --quality-metric bertscore --collect-attention --num-samples 5 --output /workspace/qwen2_5_math_7b_gsm8k.txt
-CUDA_VISIBLE_DEVICES=0,1 && python run_and_evaluate.py --model-config qwen2_5_math_7b --dataset math500 --quality-metric bertscore --collect-attention --num-samples 5 --output /workspace/qwen2_5_math_7b_math500.txt

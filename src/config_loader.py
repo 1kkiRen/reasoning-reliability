@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Tuple
 
 import yaml
 
-CONFIGS_DIR = Path(__file__).resolve().parent / "configs"
+CONFIGS_DIR = Path(__file__).resolve().parent.parent / "configs"
 
 CATEGORIES = ("dataset", "model", "prompt", "runtime", "server")
 
