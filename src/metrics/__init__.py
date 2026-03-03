@@ -1,10 +1,10 @@
 """
-Metric plug-in registry with automatic discovery.
+Реестр подключаемых метрик с автоматическим обнаружением.
 
-All ``.py`` files in this package (except ``base.py``) are scanned for
-:class:`~metrics.base.MetricModule` subclasses.  To add a new metric,
-simply drop a new module here — no registration boilerplate needed.
-To disable a metric, rename the file (e.g. add a ``_`` prefix) or delete it.
+Все файлы ``.py`` в этом пакете (кроме ``base.py``) сканируются на наличие
+подклассов :class:`~metrics.base.MetricModule`. Чтобы добавить новую метрику,
+достаточно положить новый модуль сюда — регистрация не требуется.
+Чтобы отключить метрику, переименуйте файл (например, добавьте префикс ``_``) или удалите его.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ _discovered = False
 
 
 def discover_metrics() -> None:
-    """Import every sibling module and collect MetricModule subclasses."""
+    """Импортирует все соседние модули и собирает подклассы MetricModule."""
     global _discovered
     if _discovered:
         return
@@ -52,13 +52,13 @@ def discover_metrics() -> None:
 
 
 def get_metrics() -> List[MetricModule]:
-    """Return all discovered metrics sorted by :pyattr:`MetricModule.order`."""
+    """Возвращает все найденные метрики, отсортированные по :pyattr:`MetricModule.order`."""
     discover_metrics()
     return sorted(_registry, key=lambda m: m.order)
 
 
 def get_all_columns() -> List[str]:
-    """Aggregate column names across all registered metrics (in order)."""
+    """Собирает имена столбцов всех зарегистрированных метрик (в порядке приоритета)."""
     cols: List[str] = []
     for m in get_metrics():
         cols.extend(m.columns)

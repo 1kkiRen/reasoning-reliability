@@ -1,5 +1,5 @@
 """
-ECE (Expected Calibration Error) – Perplexity estimator.
+Метрика ECE (ожидаемая ошибка калибровки) — оценка на основе перплексии.
 """
 
 from __future__ import annotations

@@ -1,5 +1,5 @@
 """
-AUROC (Area Under Receiver-Operating-Characteristic) metric.
+Метрика AUROC (площадь под ROC-кривой).
 """
 
 from __future__ import annotations

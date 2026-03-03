@@ -12,12 +12,12 @@ from datasets import load_dataset
 from tqdm import tqdm
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
-# ── инициализация lm-polygraph (должна предшествовать импортам метрик) ───
+# -- инициализация lm-polygraph (должна предшествовать импортам метрик) ---
 import src.polygraph_setup
 
 from lm_polygraph.generation_metrics.bert_score import BertScoreMetric
 
-# ── модули проекта ─────────────────────────────────────────────────────────
+# -- модули проекта ---------------------------------------------------------
 from src.answer_utils import extract_boxed_content, parse_gold_answer
 from src.config_loader import (
     list_configs,
@@ -33,7 +33,7 @@ from src.metrics import MetricContext, get_all_columns, get_metrics
 QUALITY_METRICS = ["accuracy", "bertscore"]
 
 
-# ── интерфейс командной строки ─────────────────────────────────────────────
+# -- интерфейс командной строки ---------------------------------------------
 
 def parse_args() -> argparse.Namespace:
     available_datasets = list_configs("dataset")
@@ -45,7 +45,7 @@ def parse_args() -> argparse.Namespace:
         description="Generate answers + compute PRR/AUROC in one run.",
     )
 
-    # ── селекторы конфигураций ──
+    # -- селекторы конфигураций --
     p.add_argument(
         "--dataset", required=True, choices=available_datasets,
         help="Dataset config name (from configs/dataset/).",
@@ -66,7 +66,7 @@ def parse_args() -> argparse.Namespace:
         help="Runtime config name (from configs/runtime/).",
     )
 
-    # ── переопределения CLI (имеют приоритет над значениями конфигурации) ──
+    # -- переопределения CLI (имеют приоритет над значениями конфигурации) --
     p.add_argument("--model", default=None, help="Override model name/path.")
     p.add_argument("--dtype", default=None, help="Override dtype (float16/bfloat16/float32).")
     p.add_argument("--limit", type=int, default=None, help="Limit dataset examples.")
@@ -76,7 +76,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--top-p", type=float, default=None, help="Top-p nucleus sampling.")
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
 
-    # ── настройки оценки ──
+    # -- настройки оценки --
     p.add_argument(
         "--quality-metric", choices=QUALITY_METRICS, default="accuracy",
         help="Quality metric: 'accuracy' or 'bertscore'.",
@@ -91,19 +91,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--digits", type=int, default=4)
     p.add_argument("--output", type=str, default=None, help="Write table to file.")
 
-    # ── регистрация флагов для каждого модуля метрик ──
+    # -- регистрация флагов для каждого модуля метрик --
     for metric in get_metrics():
         metric.add_cli_args(p)
 
     return p.parse_args()
 
 
-# ── основная функция ───────────────────────────────────────────────────────
+# -- основная функция -------------------------------------------------------
 
 def main() -> None:
     args = parse_args()
 
-    # ── воспроизводимость ──
+    # -- воспроизводимость --
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -114,7 +114,7 @@ def main() -> None:
         torch.backends.cudnn.benchmark = False
     print(f"Seed set to {args.seed}.", file=sys.stderr)
 
-    # ── загрузка конфигураций ──
+    # -- загрузка конфигураций --
     ds_cfg, ds_model_overrides = load_dataset_config(args.dataset)
     model_cfg = load_model_config(args.model_config)
     prompt_cfg = load_prompt_config(args.prompt_config)
@@ -122,7 +122,7 @@ def main() -> None:
 
     model_cfg.update(ds_model_overrides)
 
-    # ── определение итоговых значений ──
+    # -- определение итоговых значений --
     model_name = args.model if args.model else model_cfg["name"]
     dtype = args.dtype if args.dtype else model_cfg.get("dtype", "float16")
     max_tokens = args.max_tokens if args.max_tokens else int(model_cfg.get("max_tokens", 512))
@@ -132,7 +132,7 @@ def main() -> None:
     limit = args.limit if args.limit is not None else runtime_cfg.get("limit")
     prompt_template = prompt_cfg["template"]
 
-    # ── загрузка модели ──
+    # -- загрузка модели --
     t_model_start = time.perf_counter()
     print(f"Loading model {model_name} ...", file=sys.stderr)
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
@@ -142,7 +142,6 @@ def main() -> None:
     _model_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
     _n_params_b = getattr(_model_config, "num_parameters", None)
     if _n_params_b is None:
-        # Грубая оценка: hidden_size^2 * num_layers * 12 (типичное соотношение)
         _hs = getattr(_model_config, "hidden_size", 2048)
         _nl = getattr(_model_config, "num_hidden_layers", 28)
         _n_params_b = (_hs * _hs * _nl * 12) / 1e9
@@ -189,7 +188,7 @@ def main() -> None:
     print(f"[TIMER] Model loading: {time.perf_counter() - t_model_start:.2f}s", file=sys.stderr)
     print(f"Model loaded on {model.device}.", file=sys.stderr)
 
-    # ── загрузка датасета ──
+    # -- загрузка датасета --
     t_ds_start = time.perf_counter()
     ds = load_dataset(ds_cfg["hf_path"], ds_cfg.get("hf_config"), split=ds_cfg["split"])
     if limit:
@@ -197,7 +196,7 @@ def main() -> None:
     print(f"[TIMER] Dataset loading: {time.perf_counter() - t_ds_start:.2f}s", file=sys.stderr)
     print(f"Dataset {args.dataset}: {len(ds)} examples.", file=sys.stderr)
 
-    # ── настройка токенизатора ──
+    # -- настройка токенизатора --
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     tokenizer.padding_side = "left"
@@ -205,7 +204,7 @@ def main() -> None:
     batch_size = args.batch_size
     want_attention = getattr(args, "attention_score", True) and collect_attention
 
-    # ── генерация и сбор ──
+    # -- генерация и сбор --
     preds: List[str] = []
     golds: List[str] = []
     log_likelihoods: List[List[float]] = []
@@ -251,18 +250,18 @@ def main() -> None:
 
     print(f"[TIMER] Total generation: {time.perf_counter() - t_gen_start_all:.2f}s", file=sys.stderr)
 
-    # ── индекс слоя внимания ──
+    # -- индекс слоя внимания --
     attention_score_layer: Optional[int] = None
     if want_attention:
         attention_score_layer = 0
     args._attention_score_layer = attention_score_layer
 
-    # ── очистка памяти GPU ──
+    # -- очистка памяти GPU --
     print("Generation done. Freeing GPU memory...", file=sys.stderr)
     del model
     torch.cuda.empty_cache()
 
-    # ── отложенная инициализация BERTScore ──
+    # -- отложенная инициализация BERTScore --
     bert_scorer = None
     if args.quality_metric == "bertscore":
         t_bert_start = time.perf_counter()
@@ -270,7 +269,7 @@ def main() -> None:
         bert_scorer = BertScoreMetric(lang=args.bertscore_lang)
         print(f"[TIMER] BERTScore model loading: {time.perf_counter() - t_bert_start:.2f}s", file=sys.stderr)
 
-    # ── сбор дополнительных метрик для AttentionScore ──
+    # -- сбор дополнительных метрик для AttentionScore --
     extra_stats: Dict[str, Any] = {}
     if want_attention and any(x is not None for x in all_attention):
         extra_stats["greedy_tokens"] = [
@@ -290,7 +289,7 @@ def main() -> None:
             file=sys.stderr,
         )
 
-    # ── запуск метрик ──
+    # -- запуск метрик --
     t_metrics_start = time.perf_counter()
     print("Computing metrics...", file=sys.stderr)
     ctx = MetricContext(
@@ -312,7 +311,7 @@ def main() -> None:
         all_results.update(result)
     print(f"[TIMER] Total metrics: {time.perf_counter() - t_metrics_start:.2f}s", file=sys.stderr)
 
-    # ── генерация таблицы ──
+    # -- генерация таблицы --
     d = args.digits
     metric_columns = get_all_columns()
     headers = ["Model", "Dataset", "Quality", "N"] + metric_columns
@@ -322,7 +321,7 @@ def main() -> None:
 
     table = render_latex(headers, rows) if args.format == "latex" else render_markdown(headers, rows)
 
-    # ── итоги ──
+    # -- итоги --
     n_correct = sum(1 for p, g in zip(preds, golds) if p.strip() == g.strip())
     print(f"\n  Examples: {len(preds)}, Correct (exact): {n_correct}", file=sys.stderr)
     for col in metric_columns:

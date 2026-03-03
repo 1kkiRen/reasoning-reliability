@@ -1,8 +1,8 @@
 """
-Quality metric: accuracy & BERTScore + Perplexity uncertainty estimator.
+Метрика качества: accuracy и BERTScore + оценка неопределённости по перплексии.
 
-This module runs at *order 0* because every other metric depends on the
-quality scores and uncertainty estimates it writes into :class:`MetricContext`.
+Этот модуль выполняется с *приоритетом 0*, так как все остальные метрики
+зависят от оценок качества и неопределённости, которые он записывает в :class:`MetricContext`.
 """
 
 from __future__ import annotations
@@ -21,11 +21,11 @@ from .base import MetricContext, MetricModule
 
 
 class QualityMetric(MetricModule):
-    """Compute accuracy, quality scores, and Perplexity uncertainty.
+    """Вычисляет точность, оценки качества и неопределённость по перплексии.
 
-    Populates ``ctx.accuracy_scores``, ``ctx.quality_scores``,
-    ``ctx.binary_quality``, ``ctx.uncertainty``, and the ``ctx.stats`` dict
-    so that downstream metrics can reuse them.
+    Заполняет ``ctx.accuracy_scores``, ``ctx.quality_scores``,
+    ``ctx.binary_quality``, ``ctx.uncertainty`` и словарь ``ctx.stats``
+    для последующего использования другими метриками.
     """
 
     @property
@@ -38,7 +38,7 @@ class QualityMetric(MetricModule):
 
     @property
     def order(self) -> int:
-        return 0  # must run first
+        return 0  # должно выполняться первым
 
     # ------------------------------------------------------------------
 
@@ -46,7 +46,7 @@ class QualityMetric(MetricModule):
         if not ctx.preds:
             return {"Accuracy": None, "MeanQuality": None}
 
-        # build lm-polygraph stats dict
+        # создание словаря статистики lm-polygraph
         ctx.stats = {
             "greedy_texts": ctx.preds,
             "greedy_log_likelihoods": ctx.log_likelihoods,
@@ -54,13 +54,13 @@ class QualityMetric(MetricModule):
         if ctx.extra_stats:
             ctx.stats.update(ctx.extra_stats)
 
-        # accuracy
+        # точность
         acc_metric = AccuracyMetric()
         acc_scores = acc_metric(ctx.stats, ctx.golds)
         ctx.accuracy_scores = acc_scores
         ctx.accuracy = float(np.mean(acc_scores))
 
-        # quality (accuracy or bertscore)
+        # качество (accuracy или bertscore)
         if ctx.quality_metric_name == "bertscore":
             assert ctx.bert_scorer is not None
             quality = np.clip(ctx.bert_scorer(ctx.stats, ctx.golds), 0.0, 1.0)
@@ -70,13 +70,13 @@ class QualityMetric(MetricModule):
         ctx.quality_scores = quality
         ctx.mean_quality = float(np.mean(quality))
 
-        # binary quality (used by AUROC / ECE)
+        # бинарное качество (используется для AUROC / ECE)
         if ctx.quality_metric_name == "bertscore":
             ctx.binary_quality = (quality >= ctx.auroc_threshold).astype(float)
         else:
             ctx.binary_quality = quality
 
-        # Perplexity uncertainty
+        # неопределенность (Perplexity)
         ctx.uncertainty = Perplexity()(ctx.stats)
 
         return {

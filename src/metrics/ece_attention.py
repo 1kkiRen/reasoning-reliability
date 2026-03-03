@@ -1,5 +1,5 @@
 """
-ECE (Expected Calibration Error) – AttentionScore estimator.
+Метрика ECE (ожидаемая ошибка калибровки) — оценка на основе AttentionScore.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from .base import MetricContext, MetricModule
 
 logger = logging.getLogger(__name__)
 
-# Lazy import – may not be available in every environment.
+# Отложенный импорт — может быть недоступен в некоторых окружениях.
 try:
     from lm_polygraph.estimators.attention_score import AttentionScore
     from lm_polygraph.ue_metrics.ece import ECE

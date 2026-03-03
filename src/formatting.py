@@ -1,5 +1,5 @@
 """
-Output-formatting helpers: Markdown and LaTeX tables.
+Вспомогательные функции форматирования вывода: таблицы Markdown и LaTeX.
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ from typing import List, Optional
 
 
 def fmt(v: Optional[float], d: int) -> str:
-    """Format a float to *d* decimal places, or ``'N/A'`` if ``None``."""
+    """Форматирует число с плавающей точкой до *d* знаков после запятой, или ``'N/A'`` при ``None``."""
     return "N/A" if v is None else f"{v:.{d}f}"
 
 

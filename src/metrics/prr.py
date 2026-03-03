@@ -1,5 +1,5 @@
 """
-PRR (Prediction–Rejection Ratio) metric.
+Метрика PRR (отношение прогнозов к отклонениям).
 """
 
 from __future__ import annotations

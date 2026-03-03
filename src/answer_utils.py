@@ -1,5 +1,5 @@
 """
-Answer-extraction helpers shared between generation and evaluation.
+Вспомогательные функции извлечения ответов, используемые при генерации и оценке.
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 
 
 def extract_boxed_content(text: str) -> Optional[str]:
-    r"""Extract the content of the last ``\boxed{…}`` block in *text*."""
+    r"""Извлекает содержимое последнего блока ``\boxed{…}`` из *text*."""
     marker = "\\boxed"
     start = 0
     while True:
@@ -30,7 +30,7 @@ def extract_boxed_content(text: str) -> Optional[str]:
 
 
 def extract_gsm8k_gold_answer(solution: str) -> str:
-    """Extract the numeric answer after ``####`` in GSM8K solutions."""
+    """Извлекает числовой ответ после ``####`` в решениях GSM8K."""
     if "####" in solution:
         return solution.split("####")[-1].strip()
     lines = [line.strip() for line in solution.splitlines() if line.strip()]
@@ -38,7 +38,7 @@ def extract_gsm8k_gold_answer(solution: str) -> str:
 
 
 def parse_gold_answer(ds_cfg: Dict[str, Any], row: Dict[str, Any]) -> str:
-    """Return the gold-standard answer string from a dataset row."""
+    """Возвращает эталонный ответ из строки датасета."""
     if ds_cfg["solution_col"]:
         return str(row.get(ds_cfg["answer_col"], "") or "")
     return extract_gsm8k_gold_answer(str(row.get(ds_cfg["answer_col"], "") or ""))
