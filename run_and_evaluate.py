@@ -10,14 +10,14 @@ import numpy as np
 import torch
 from datasets import load_dataset
 from tqdm import tqdm
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
-# ── bootstrap lm-polygraph (must precede metric imports) ───────────────────
+# ── инициализация lm-polygraph (должна предшествовать импортам метрик) ───
 import src.polygraph_setup
 
 from lm_polygraph.generation_metrics.bert_score import BertScoreMetric
 
-# ── project modules ────────────────────────────────────────────────────────
+# ── модули проекта ─────────────────────────────────────────────────────────
 from src.answer_utils import extract_boxed_content, parse_gold_answer
 from src.config_loader import (
     list_configs,
@@ -33,7 +33,7 @@ from src.metrics import MetricContext, get_all_columns, get_metrics
 QUALITY_METRICS = ["accuracy", "bertscore"]
 
 
-# ── CLI ────────────────────────────────────────────────────────────────────
+# ── интерфейс командной строки ─────────────────────────────────────────────
 
 def parse_args() -> argparse.Namespace:
     available_datasets = list_configs("dataset")
@@ -45,7 +45,7 @@ def parse_args() -> argparse.Namespace:
         description="Generate answers + compute PRR/AUROC in one run.",
     )
 
-    # ── config selectors ──
+    # ── селекторы конфигураций ──
     p.add_argument(
         "--dataset", required=True, choices=available_datasets,
         help="Dataset config name (from configs/dataset/).",
@@ -66,7 +66,7 @@ def parse_args() -> argparse.Namespace:
         help="Runtime config name (from configs/runtime/).",
     )
 
-    # ── CLI overrides (take precedence over config values) ──
+    # ── переопределения CLI (имеют приоритет над значениями конфигурации) ──
     p.add_argument("--model", default=None, help="Override model name/path.")
     p.add_argument("--dtype", default=None, help="Override dtype (float16/bfloat16/float32).")
     p.add_argument("--limit", type=int, default=None, help="Limit dataset examples.")
@@ -76,7 +76,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--top-p", type=float, default=None, help="Top-p nucleus sampling.")
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
 
-    # ── evaluation settings ──
+    # ── настройки оценки ──
     p.add_argument(
         "--quality-metric", choices=QUALITY_METRICS, default="accuracy",
         help="Quality metric: 'accuracy' or 'bertscore'.",
@@ -91,19 +91,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--digits", type=int, default=4)
     p.add_argument("--output", type=str, default=None, help="Write table to file.")
 
-    # ── let each metric module register its own flags ──
+    # ── регистрация флагов для каждого модуля метрик ──
     for metric in get_metrics():
         metric.add_cli_args(p)
 
     return p.parse_args()
 
 
-# ── main ───────────────────────────────────────────────────────────────────
+# ── основная функция ───────────────────────────────────────────────────────
 
 def main() -> None:
     args = parse_args()
 
-    # ── reproducibility ──
+    # ── воспроизводимость ──
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -114,7 +114,7 @@ def main() -> None:
         torch.backends.cudnn.benchmark = False
     print(f"Seed set to {args.seed}.", file=sys.stderr)
 
-    # ── load configs ──
+    # ── загрузка конфигураций ──
     ds_cfg, ds_model_overrides = load_dataset_config(args.dataset)
     model_cfg = load_model_config(args.model_config)
     prompt_cfg = load_prompt_config(args.prompt_config)
@@ -122,7 +122,7 @@ def main() -> None:
 
     model_cfg.update(ds_model_overrides)
 
-    # ── resolve final values ──
+    # ── определение итоговых значений ──
     model_name = args.model if args.model else model_cfg["name"]
     dtype = args.dtype if args.dtype else model_cfg.get("dtype", "float16")
     max_tokens = args.max_tokens if args.max_tokens else int(model_cfg.get("max_tokens", 512))
@@ -132,21 +132,21 @@ def main() -> None:
     limit = args.limit if args.limit is not None else runtime_cfg.get("limit")
     prompt_template = prompt_cfg["template"]
 
-    # ── load model ──
+    # ── загрузка модели ──
     t_model_start = time.perf_counter()
     print(f"Loading model {model_name} ...", file=sys.stderr)
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
 
-    # Check model size to decide placement strategy.
-    # Small models (< 15B) are faster on a single GPU than split via pipeline parallelism.
+    # Выбор стратегии размещения в зависимости от размера модели.
+    # Небольшие модели (< 4B) работают быстрее на одном GPU, чем при pipeline-распараллеливании.
     _model_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
     _n_params_b = getattr(_model_config, "num_parameters", None)
     if _n_params_b is None:
-        # Rough estimate: hidden_size^2 * num_layers * 12 (typical transformer ratio)
+        # Грубая оценка: hidden_size^2 * num_layers * 12 (типичное соотношение)
         _hs = getattr(_model_config, "hidden_size", 2048)
         _nl = getattr(_model_config, "num_hidden_layers", 28)
         _n_params_b = (_hs * _hs * _nl * 12) / 1e9
-    _single_gpu = _n_params_b < 4  # fits comfortably on one A100-40GB in bf16
+    _single_gpu = _n_params_b < 4
 
     if _single_gpu:
         _device_map = {"": 0}
@@ -160,6 +160,19 @@ def main() -> None:
         torch_dtype=resolve_dtype(dtype),
         device_map=_device_map,
     )
+
+    quantization = model_cfg.get("quantization", None)
+    if quantization == "4bit":
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=resolve_dtype(dtype),
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+        )
+        print("Using 4-bit (NF4) bitsandbytes quantization.", file=sys.stderr)
+    elif quantization == "8bit":
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+        print("Using 8-bit bitsandbytes quantization.", file=sys.stderr)
 
     collect_attention = getattr(args, "collect_attention", False)
     if collect_attention:
@@ -176,7 +189,7 @@ def main() -> None:
     print(f"[TIMER] Model loading: {time.perf_counter() - t_model_start:.2f}s", file=sys.stderr)
     print(f"Model loaded on {model.device}.", file=sys.stderr)
 
-    # ── load dataset ──
+    # ── загрузка датасета ──
     t_ds_start = time.perf_counter()
     ds = load_dataset(ds_cfg["hf_path"], ds_cfg.get("hf_config"), split=ds_cfg["split"])
     if limit:
@@ -184,7 +197,7 @@ def main() -> None:
     print(f"[TIMER] Dataset loading: {time.perf_counter() - t_ds_start:.2f}s", file=sys.stderr)
     print(f"Dataset {args.dataset}: {len(ds)} examples.", file=sys.stderr)
 
-    # ── prepare tokenizer ──
+    # ── настройка токенизатора ──
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     tokenizer.padding_side = "left"
@@ -192,7 +205,7 @@ def main() -> None:
     batch_size = args.batch_size
     want_attention = getattr(args, "attention_score", True) and collect_attention
 
-    # ── generate + collect ──
+    # ── генерация и сбор ──
     preds: List[str] = []
     golds: List[str] = []
     log_likelihoods: List[List[float]] = []
@@ -238,19 +251,18 @@ def main() -> None:
 
     print(f"[TIMER] Total generation: {time.perf_counter() - t_gen_start_all:.2f}s", file=sys.stderr)
 
-    # ── attention layer index (for AttentionScore) ──
+    # ── индекс слоя внимания ──
     attention_score_layer: Optional[int] = None
     if want_attention:
         attention_score_layer = 0
-    # Store on args so metric modules can access it
     args._attention_score_layer = attention_score_layer
 
-    # ── free GPU ──
+    # ── очистка памяти GPU ──
     print("Generation done. Freeing GPU memory...", file=sys.stderr)
     del model
     torch.cuda.empty_cache()
 
-    # ── BERTScore init (lazy) ──
+    # ── отложенная инициализация BERTScore ──
     bert_scorer = None
     if args.quality_metric == "bertscore":
         t_bert_start = time.perf_counter()
@@ -258,7 +270,7 @@ def main() -> None:
         bert_scorer = BertScoreMetric(lang=args.bertscore_lang)
         print(f"[TIMER] BERTScore model loading: {time.perf_counter() - t_bert_start:.2f}s", file=sys.stderr)
 
-    # ── build extra_stats for AttentionScore ──
+    # ── сбор дополнительных метрик для AttentionScore ──
     extra_stats: Dict[str, Any] = {}
     if want_attention and any(x is not None for x in all_attention):
         extra_stats["greedy_tokens"] = [
@@ -278,7 +290,7 @@ def main() -> None:
             file=sys.stderr,
         )
 
-    # ── run metric plug-ins ──
+    # ── запуск метрик ──
     t_metrics_start = time.perf_counter()
     print("Computing metrics...", file=sys.stderr)
     ctx = MetricContext(
@@ -300,7 +312,7 @@ def main() -> None:
         all_results.update(result)
     print(f"[TIMER] Total metrics: {time.perf_counter() - t_metrics_start:.2f}s", file=sys.stderr)
 
-    # ── build table ──
+    # ── генерация таблицы ──
     d = args.digits
     metric_columns = get_all_columns()
     headers = ["Model", "Dataset", "Quality", "N"] + metric_columns
@@ -310,7 +322,7 @@ def main() -> None:
 
     table = render_latex(headers, rows) if args.format == "latex" else render_markdown(headers, rows)
 
-    # ── summary ──
+    # ── итоги ──
     n_correct = sum(1 for p, g in zip(preds, golds) if p.strip() == g.strip())
     print(f"\n  Examples: {len(preds)}, Correct (exact): {n_correct}", file=sys.stderr)
     for col in metric_columns:
