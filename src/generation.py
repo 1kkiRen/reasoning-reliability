@@ -1,6 +1,6 @@
 """
-Text generation helpers: single-example and batched generation with
-optional attention-map collection.
+Вспомогательные функции генерации текста: одиночная и пакетная генерация
+с опциональным сбором карт внимания.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 
-# ── dtype helper ───────────────────────────────────────────────────────────
+# -- вспомогательная функция для dtype --------------------------------------
 
 def resolve_dtype(value: Optional[str]) -> torch.dtype:
     if not value:
@@ -30,7 +30,7 @@ def resolve_dtype(value: Optional[str]) -> torch.dtype:
     return torch.float16
 
 
-# ── result container ───────────────────────────────────────────────────────
+# -- контейнер результатов --------------------------------------------------
 
 @dataclass
 class BatchResult:
@@ -38,10 +38,10 @@ class BatchResult:
     text: str
     log_probs: List[float]
     token_ids: Optional[List[int]] = None
-    attention: Optional[np.ndarray] = None  # aggregated attention map
+    attention: Optional[np.ndarray] = None  # агрегированная карта внимания (опционально)
 
 
-# ── single-example generation ──────────────────────────────────────────────
+# -- генерация одного примера -----------------------------------------------
 
 def generate_one(
     model: Any,
@@ -52,7 +52,7 @@ def generate_one(
     temperature: float,
     top_p: float,
 ) -> Tuple[str, List[float]]:
-    """Generate text and return ``(generated_text, list_of_log_probs)``."""
+    """Генерирует текст и возвращает ``(сгенерированный_текст, список_логарифмических_вероятностей)``."""
     if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template is not None:
         formatted_prompt = tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
@@ -97,7 +97,7 @@ def generate_one(
     return generated_text, log_probs
 
 
-# ── batched generation ─────────────────────────────────────────────────────
+# -- пакетная генерация -----------------------------------------------------
 
 def generate_batch(
     model: Any,
@@ -110,10 +110,10 @@ def generate_batch(
     *,
     collect_attention: bool = False,
 ) -> List[BatchResult]:
-    """Batched generation: process *all* prompts in one forward pass.
+    """Пакетная генерация: обрабатывает *все* промпты за один проход.
 
-    If *collect_attention* is ``True``, a separate forward pass captures
-    attention maps (needed for AttentionScore ECE).
+    Если *collect_attention* равно ``True``, выполняется отдельный прямой
+    проход для сбора карт внимания (необходимо для ECE AttentionScore).
     """
     if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template is not None:
         t0 = time.perf_counter()
@@ -193,7 +193,7 @@ def generate_batch(
     return results
 
 
-# ── attention collection (private) ─────────────────────────────────────────
+# -- сбор внимания \(внутренний метод\) -------------------------------------
 
 def _attach_attention_maps(
     model: Any,
@@ -201,11 +201,11 @@ def _attach_attention_maps(
     prompts: List[str],
     results: List[BatchResult],
 ) -> List[BatchResult]:
-    """Forward pass over each (prompt + generation) to capture attention.
+    """Прямой проход по каждой паре (промпт + генерация) для сбора внимания.
 
-    Each example is processed individually to avoid OOM / CUDA errors with
-    long, variable-length sequences on multi-GPU setups.
-    Only the middle attention layer is kept to reduce VRAM.
+    Каждый пример обрабатывается отдельно, чтобы избежать ошибок OOM / CUDA
+    при работе с длинными последовательностями на многогпу-конфигурациях.
+    Сохраняется только средний слой внимания для экономии VRAM.
     """
     t_attn_total = time.perf_counter()
     t_fwd_sum = 0.0
@@ -255,7 +255,7 @@ def _attach_attention_maps(
         t_fwd_sum += time.perf_counter() - t_fwd
 
         t_pp = time.perf_counter()
-        # Take only the middle layer directly — avoids stacking all 28 layers
+        # Берём только средний слой — избегаем хранения всех слоёв в памяти
         mid_layer_idx = len(fwd.attentions) // 2
         attn = fwd.attentions[mid_layer_idx][0].cpu().float().numpy()  # (heads, seq, seq)
         del fwd

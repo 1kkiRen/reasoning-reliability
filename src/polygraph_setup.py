@@ -1,10 +1,10 @@
 """
-Bootstrap lm-polygraph namespace packages so they can be imported
-from the vendored ``lm-polygraph/src`` directory.
+Инициализация пространств имён lm-polygraph для импорта
+из встроенной директории ``lm-polygraph/src``.
 
-Import this module **before** any ``from lm_polygraph …`` imports.
-Python guarantees a module body executes only once, so multiple
-``import polygraph_setup`` statements are safe and cheap.
+Импортируйте этот модуль **перед** любыми импортами ``from lm_polygraph …``.
+Python гарантирует однократное выполнение тела модуля, поэтому многократный
+``import polygraph_setup`` безопасен и не несёт накладных расходов.
 """
 
 import sys
@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 def _ensure_package(name: str, path: str) -> None:
-    """Register a bare namespace package in *sys.modules* if not already loaded."""
+    """Регистрирует пространство имён в *sys.modules*, если оно ещё не загружено."""
     if name not in sys.modules:
         mod = _types.ModuleType(name)
         mod.__path__ = [path]

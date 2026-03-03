@@ -1,11 +1,11 @@
 """
-src – core library package for the evaluation pipeline.
+src — основной пакет библиотеки для пайплайна оценки.
 
-Submodules:
-    polygraph_setup   – bootstrap lm-polygraph namespace packages
-    config_loader     – YAML config loading
-    answer_utils      – answer extraction helpers
-    formatting        – Markdown / LaTeX table rendering
-    generation        – text generation (single & batched)
-    metrics           – pluggable metric system (sub-package)
+Подмодули:
+    polygraph_setup   — инициализация пространства имён lm-polygraph
+    config_loader     — загрузка конфигураций YAML
+    answer_utils      — вспомогательные функции извлечения ответов
+    formatting        — формирование таблиц Markdown / LaTeX
+    generation        — генерация текста (одиночная и пакетная)
+    metrics           — система подключаемых метрик (подпакет)
 """
