@@ -55,7 +55,7 @@ src/                         ← основной пакет библиотек�
     __init__.py              ← реестр: discover_metrics(), get_metrics(), get_all_columns()
     base.py                  ← MetricContext (общий контекст) + MetricModule (абстрактный класс)
     accuracy.py              ← QualityMetric: Accuracy, BERTScore, Perplexity UE  [order=0]
-    prr.py                   ← PRRMetric: PRR, PRR_norm                           [order=20]
+    prr.py                   ← PRRMetric: PRR_{UE}, PRR_norm_{UE}                 [order=20]
     auroc.py                 ← AUROCMetric: AUROC                                 [order=20]
     ece_perplexity.py        ← ECEPerplexityMetric: ECE (Perplexity)              [order=20]
     ece_attention.py         ← ECEAttentionMetric: ECE (AttentionScore)            [order=20]
@@ -183,7 +183,7 @@ class MetricModule(ABC):
 | order | Модуль | Что делает |
 |---|---|---|
 | 0 | `QualityMetric` | Accuracy, BERTScore, Perplexity UE; заполняет `ctx.quality_scores` и `ctx.uncertainty` |
-| 20 | `PRRMetric` | PRR, PRR_norm (использует `ctx.quality_scores`, `ctx.uncertainty`) |
+| 20 | `PRRMetric` | PRR_{UE}, PRR_norm_{UE} (использует `ctx.quality_scores`, `ctx.uncertainty`) |
 | 20 | `AUROCMetric` | AUROC (использует `ctx.binary_quality`, `ctx.uncertainty`) |
 | 20 | `ECEPerplexityMetric` | ECE по Perplexity (использует `ctx.binary_quality`, `ctx.uncertainty`) |
 | 20 | `ECEAttentionMetric` | ECE по AttentionScore (использует `ctx.stats`, `ctx.binary_quality`) |
@@ -367,7 +367,7 @@ class BatchResult:
 
 **Назначение:** PRR (Prediction-Rejection Ratio).
 
-**Столбцы:** `PRR`, `PRR_norm`
+**Столбцы:** `PRR_{UE}`, `PRR_norm_{UE}`
 
 **CLI-флаги:** `--prr` / `--no-prr`
 
@@ -375,7 +375,7 @@ class BatchResult:
 - Использует `PredictionRejectionArea()` из lm-polygraph.
 - Нормализует PRR относительно oracle и random baseline:
   ```
-  PRR_norm = (PRR - random_PRR) / (oracle_PRR - random_PRR)
+  PRR_norm_{UE} = (PRR_{UE} - random_PRR) / (oracle_PRR - random_PRR)
   ```
 
 ---
@@ -625,15 +625,15 @@ $$\text{AttentionScore}_i = -\frac{1}{H} \sum_{h=1}^{H} \sum_{t} \log\, a_{h,t,t
 
 **Диапазон:** зависит от нормализации качества.
 
-**PRR_norm (нормализованный):**
-$$\text{PRR\_norm} = \frac{\text{PRR} - \text{PRR}_{random}}{\text{PRR}_{oracle} - \text{PRR}_{random}}$$
+**PRR_norm_{UE} (нормализованный):**
+$$\text{PRR\_norm}_{UE} = \frac{\text{PRR}_{UE} - \text{PRR}_{random}}{\text{PRR}_{oracle} - \text{PRR}_{random}}$$
 
-**Диапазон PRR_norm:** `(-∞, 1.0]`
+**Диапазон PRR_norm_{UE}:** `(-∞, 1.0]`
 
 **Интерпретация:**
-- `PRR_norm = 1.0` — идеальный оценщик (отклоняет сначала все неправильные).
-- `PRR_norm = 0.0` — не лучше случайного отклонения.
-- `PRR_norm < 0` — хуже случайного (инвертированная калибровка).
+- `PRR_norm_{UE} = 1.0` — идеальный оценщик (отклоняет сначала все неправильные).
+- `PRR_norm_{UE} = 0.0` — не лучше случайного отклонения.
+- `PRR_norm_{UE} < 0` — хуже случайного (инвертированная калибровка).
 
 **Пример:**
 ```
@@ -646,7 +646,7 @@ $$\text{PRR\_norm} = \frac{\text{PRR} - \text{PRR}_{random}}{\text{PRR}_{oracle}
 При отклонении 40% (2 самых неопределённых):
   Оставшиеся: [пример 4, 0, 2] -> точность = [1, 1, 1] -> среднее = 1.0
 
-PRR_norm ≈ 0.8+ -> хороший оценщик, отклоняет неправильные первыми.
+PRR_norm_{UE} ≈ 0.8+ -> хороший оценщик, отклоняет неправильные первыми.
 ```
 
 ---
@@ -825,15 +825,15 @@ python run_and_evaluate.py \
 ### Пример выходной таблицы:
 
 ```
-| Model                            | Dataset | Quality  | N   | Accuracy | MeanQuality | AUROC  | ECE_AttentionScore | ECE_Perplexity | PRR    | PRR_norm |
-| -------------------------------- | ------- | -------- | --- | -------- | ----------- | ------ | ------------------ | -------------- | ------ | -------- |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | accuracy | 200 | 0.7300   | 0.7300      | 0.8410 | 0.1450             | 0.0920         | 0.8120 | 0.6230   |
+| Model                            | Dataset | Quality  | N   | Accuracy | MeanQuality | AUROC  | ECE_AttentionScore | ECE_Perplexity | PRR_Perplexity | PRR_norm_Perplexity |
+| -------------------------------- | ------- | -------- | --- | -------- | ----------- | ------ | ------------------ | -------------- | -------------- | ------------------- |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | accuracy | 200 | 0.7300   | 0.7300      | 0.8410 | 0.1450             | 0.0920         | 0.8120         | 0.6230              |
 ```
 
 ### Интерпретация результата:
 
 - **Accuracy = 0.73** — модель правильно ответила на 73% задач GSM8K.
-- **PRR_norm = 0.623** — оценщик Perplexity значительно лучше случайного в задаче отклонения неправильных ответов (62.3% от oracle).
+- **PRR_norm_Perplexity = 0.623** — оценщик Perplexity значительно лучше случайного в задаче отклонения неправильных ответов (62.3% от oracle).
 - **AUROC = 0.841** — хорошее разделение правильных/неправильных по уверенности.
 - **ECE_Perplexity = 0.092** — умеренная калибровка; уверенность (Perplexity) немного систематически отклоняется от реальной точности.
 - **ECE_AttentionScore = 0.145** — калибровка по attention хуже, чем по perplexity.
@@ -843,7 +843,7 @@ python run_and_evaluate.py \
 | Метрика | Отлично | Хорошо | Умеренно | Плохо |
 |---|---|---|---|---|
 | Accuracy | > 0.90 | 0.70 – 0.90 | 0.50 – 0.70 | < 0.50 |
-| PRR_norm | > 0.80 | 0.50 – 0.80 | 0.20 – 0.50 | < 0.20 |
+| PRR_norm_{UE} | > 0.80 | 0.50 – 0.80 | 0.20 – 0.50 | < 0.20 |
 | AUROC | > 0.90 | 0.75 – 0.90 | 0.60 – 0.75 | < 0.60 |
 | ECE | < 0.03 | 0.03 – 0.08 | 0.08 – 0.15 | > 0.15 |
 

@@ -48,6 +48,7 @@ class MetricContext:
     mean_quality: Optional[float] = None
     binary_quality: Optional[np.ndarray] = None
     uncertainty: Optional[np.ndarray] = None    # оценка неопределённости по перплексии
+    uncertainty_name: Optional[str] = None      # имя используемого оценщика UE (например, Perplexity)
 
 
 # -- абстрактный модуль метрики ---------------------------------------------

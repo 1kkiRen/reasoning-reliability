@@ -77,7 +77,9 @@ class QualityMetric(MetricModule):
             ctx.binary_quality = quality
 
         # неопределенность (Perplexity)
-        ctx.uncertainty = Perplexity()(ctx.stats)
+        perp = Perplexity()
+        ctx.uncertainty = perp(ctx.stats)
+        ctx.uncertainty_name = str(perp)
 
         return {
             "Accuracy": ctx.accuracy,

@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 
 class PRRMetric(MetricModule):
+    def __init__(self) -> None:
+        self._columns = ["PRR", "PRR_norm"]
 
     @property
     def name(self) -> str:
@@ -24,7 +26,7 @@ class PRRMetric(MetricModule):
 
     @property
     def columns(self) -> List[str]:
-        return ["PRR", "PRR_norm"]
+        return self._columns
 
     def add_cli_args(self, parser) -> None:
         parser.add_argument(
@@ -37,10 +39,15 @@ class PRRMetric(MetricModule):
         )
 
     def compute(self, ctx: MetricContext) -> Dict[str, Optional[float]]:
+        ue_name = getattr(ctx, "uncertainty_name", None) or "uncertainty"
+        prr_key = f"PRR_{ue_name}"
+        prr_norm_key = f"PRR_norm_{ue_name}"
+        self._columns = [prr_key, prr_norm_key]
+
         if ctx.args and not getattr(ctx.args, "prr", True):
-            return {"PRR": None, "PRR_norm": None}
+            return {prr_key: None, prr_norm_key: None}
         if ctx.quality_scores is None or ctx.uncertainty is None:
-            return {"PRR": None, "PRR_norm": None}
+            return {prr_key: None, prr_norm_key: None}
 
         prr_metric = PredictionRejectionArea()
         target = ctx.quality_scores.tolist()
@@ -62,4 +69,4 @@ class PRRMetric(MetricModule):
             except Exception:
                 pass
 
-        return {"PRR": prr_val, "PRR_norm": prr_norm}
+        return {prr_key: prr_val, prr_norm_key: prr_norm}
