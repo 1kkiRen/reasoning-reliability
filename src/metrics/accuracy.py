@@ -53,6 +53,10 @@ class QualityMetric(MetricModule):
         }
         if ctx.extra_stats:
             ctx.stats.update(ctx.extra_stats)
+        if ctx.input_texts is not None:
+            ctx.stats["input_texts"] = ctx.input_texts
+        if ctx.model is not None:
+            ctx.stats["model"] = ctx.model
 
         # точность
         acc_metric = AccuracyMetric()

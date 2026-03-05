@@ -55,9 +55,10 @@ src/                         ← основной пакет библиотек�
     __init__.py              ← реестр: discover_metrics(), get_metrics(), get_all_columns()
     base.py                  ← MetricContext (общий контекст) + MetricModule (абстрактный класс)
     accuracy.py              ← QualityMetric: Accuracy, BERTScore, Perplexity UE  [order=0]
-    prr.py                   ← PRRMetric: PRR_{UE}, PRR_norm_{UE}                 [order=20]
+    prr.py                   ← PRRMetric: PRR, PRR_norm                           [order=20]
     auroc.py                 ← AUROCMetric: AUROC                                 [order=20]
-    ece_perplexity.py        ← ECEPerplexityMetric: ECE (Perplexity)              [order=20]
+    ece_perplexity.py        ← ECEPerplexityMetric: ECE (Perplexity/MaxProb)       [order=20]
+    ece_p_true.py            ← ECEPTrueMetric: ECE (PTrue)                         [order=20]
     ece_attention.py         ← ECEAttentionMetric: ECE (AttentionScore)            [order=20]
 
 configs/                     ← YAML-конфигурации
@@ -183,9 +184,10 @@ class MetricModule(ABC):
 | order | Модуль | Что делает |
 |---|---|---|
 | 0 | `QualityMetric` | Accuracy, BERTScore, Perplexity UE; заполняет `ctx.quality_scores` и `ctx.uncertainty` |
-| 20 | `PRRMetric` | PRR_{UE}, PRR_norm_{UE} (использует `ctx.quality_scores`, `ctx.uncertainty`) |
+| 20 | `PRRMetric` | PRR, PRR_norm (использует `ctx.quality_scores`, `ctx.uncertainty`) |
 | 20 | `AUROCMetric` | AUROC (использует `ctx.binary_quality`, `ctx.uncertainty`) |
-| 20 | `ECEPerplexityMetric` | ECE по Perplexity (использует `ctx.binary_quality`, `ctx.uncertainty`) |
+| 20 | `ECEPerplexityMetric` | ECE по Perplexity/MaxProb (использует `ctx.binary_quality`, `ctx.uncertainty`) |
+| 20 | `ECEPTrueMetric` | ECE по PTrue (использует `ctx.binary_quality`, `ctx.uncertainty`) |
 | 20 | `ECEAttentionMetric` | ECE по AttentionScore (использует `ctx.stats`, `ctx.binary_quality`) |
 
 ---
@@ -367,7 +369,7 @@ class BatchResult:
 
 **Назначение:** PRR (Prediction-Rejection Ratio).
 
-**Столбцы:** `PRR_{UE}`, `PRR_norm_{UE}`
+**Столбцы:** `PRR`, `PRR_norm`
 
 **CLI-флаги:** `--prr` / `--no-prr`
 
@@ -375,7 +377,7 @@ class BatchResult:
 - Использует `PredictionRejectionArea()` из lm-polygraph.
 - Нормализует PRR относительно oracle и random baseline:
   ```
-  PRR_norm_{UE} = (PRR_{UE} - random_PRR) / (oracle_PRR - random_PRR)
+  PRR_norm = (PRR - random_PRR) / (oracle_PRR - random_PRR)
   ```
 
 ---
@@ -397,9 +399,9 @@ class BatchResult:
 
 ### 7.4 `src/metrics/ece_perplexity.py` — `ECEPerplexityMetric` (order=20)
 
-**Назначение:** ECE по оценщику Perplexity.
+**Назначение:** ECE по оценщику Perplexity (и по умолчанию для MaxProb).
 
-**Столбцы:** `ECE_Perplexity`
+**Столбцы:** `ECE`
 
 **CLI-флаги:** `--ece` / `--no-ece`
 
@@ -408,15 +410,29 @@ class BatchResult:
 ece = ECE(normalize=True)
 val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 ```
-Доступен всегда (Perplexity UE вычисляется в `QualityMetric`).
+Доступен при наличии `ctx.uncertainty` (Perplexity/MaxProb).
 
 ---
 
-### 7.5 `src/metrics/ece_attention.py` — `ECEAttentionMetric` (order=20)
+### 7.5 `src/metrics/ece_p_true.py` — `ECEPTrueMetric` (order=20)
+
+**Назначение:** ECE по оценщику PTrue.
+
+**Столбцы:** `ECE`
+
+**CLI-флаги:** `--ece` / `--no-ece`
+
+**Что делает:**
+- Использует `ctx.uncertainty` (PTrue).
+- Подаёт результат в `ECE(normalize=True)`.
+
+---
+
+### 7.6 `src/metrics/ece_attention.py` — `ECEAttentionMetric` (order=20)
 
 **Назначение:** ECE по оценщику AttentionScore.
 
-**Столбцы:** `ECE_AttentionScore`
+**Столбцы:** `ECE`
 
 **CLI-флаги:** `--attention-score` / `--no-attention-score`, `--collect-attention`
 
@@ -467,6 +483,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--quality-metric` | `accuracy` | `accuracy` или `bertscore` |
 | `--bertscore-lang` | `en` | Язык для BERTScore |
 | `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore |
+| `--ue-estimators` | `perplexity` | UE-оценщики (через запятую), например `perplexity,maxprob,p_true` |
 | `--batch-size` | `32` | Размер батча |
 | `--format` | `markdown` | Формат вывода |
 | `--digits` | `4` | Число десятичных знаков |
@@ -476,11 +493,11 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 | Флаг | Описание |
 |---|---|
-| `--collect-attention` | Собирать attention-карты (нужно для ECE-AttentionScore) |
-| `--attention-score` / `--no-attention-score` | Включить/выключить ECE-AttentionScore |
+| `--collect-attention` | Собирать attention-карты (нужно для ECE на AttentionScore) |
+| `--attention-score` / `--no-attention-score` | Включить/выключить ECE на AttentionScore |
 | `--prr` / `--no-prr` | Включить/выключить PRR |
 | `--auroc` / `--no-auroc` | Включить/выключить AUROC |
-| `--ece` / `--no-ece` | Включить/выключить ECE-Perplexity |
+| `--ece` / `--no-ece` | Включить/выключить ECE |
 
 ### Алгоритм `main()`
 
@@ -502,7 +519,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 11. Создание MetricContext
 12. Последовательный запуск всех метрик (в порядке order):
     - QualityMetric (order=0) -> заполняет ctx
-    - PRR, AUROC, ECE-Perplexity, ECE-AttentionScore (order=20)
+    - PRR, AUROC, ECE (order=20)
 13. Формирование и вывод таблицы результатов
 ```
 
@@ -625,15 +642,15 @@ $$\text{AttentionScore}_i = -\frac{1}{H} \sum_{h=1}^{H} \sum_{t} \log\, a_{h,t,t
 
 **Диапазон:** зависит от нормализации качества.
 
-**PRR_norm_{UE} (нормализованный):**
-$$\text{PRR\_norm}_{UE} = \frac{\text{PRR}_{UE} - \text{PRR}_{random}}{\text{PRR}_{oracle} - \text{PRR}_{random}}$$
+**PRR_norm (нормализованный):**
+$$\text{PRR\_norm} = \frac{\text{PRR} - \text{PRR}_{random}}{\text{PRR}_{oracle} - \text{PRR}_{random}}$$
 
-**Диапазон PRR_norm_{UE}:** `(-∞, 1.0]`
+**Диапазон PRR_norm:** `(-∞, 1.0]`
 
 **Интерпретация:**
-- `PRR_norm_{UE} = 1.0` — идеальный оценщик (отклоняет сначала все неправильные).
-- `PRR_norm_{UE} = 0.0` — не лучше случайного отклонения.
-- `PRR_norm_{UE} < 0` — хуже случайного (инвертированная калибровка).
+- `PRR_norm = 1.0` — идеальный оценщик (отклоняет сначала все неправильные).
+- `PRR_norm = 0.0` — не лучше случайного отклонения.
+- `PRR_norm < 0` — хуже случайного (инвертированная калибровка).
 
 **Пример:**
 ```
@@ -646,7 +663,7 @@ $$\text{PRR\_norm}_{UE} = \frac{\text{PRR}_{UE} - \text{PRR}_{random}}{\text{PRR
 При отклонении 40% (2 самых неопределённых):
   Оставшиеся: [пример 4, 0, 2] -> точность = [1, 1, 1] -> среднее = 1.0
 
-PRR_norm_{UE} ≈ 0.8+ -> хороший оценщик, отклоняет неправильные первыми.
+PRR_norm ≈ 0.8+ -> хороший оценщик, отклоняет неправильные первыми.
 ```
 
 ---
@@ -726,7 +743,7 @@ ECE = 0.20×0.07 + 0.15×0.03 + 0.25×0.02 + 0.20×0.02 + 0.20×0.04
 | ECE-вариант | Оценщик UE | Модуль | Когда доступен |
 |---|---|---|---|
 | ECE-Perplexity | Perplexity | `src/metrics/ece_perplexity.py` | Всегда |
-| ECE-AttentionScore | AttentionScore | `src/metrics/ece_attention.py` | При `--collect-attention` |
+| ECE (AttentionScore) | AttentionScore | `src/metrics/ece_attention.py` | При `--collect-attention` |
 
 ---
 
@@ -825,25 +842,25 @@ python run_and_evaluate.py \
 ### Пример выходной таблицы:
 
 ```
-| Model                            | Dataset | Quality  | N   | Accuracy | MeanQuality | AUROC  | ECE_AttentionScore | ECE_Perplexity | PRR_Perplexity | PRR_norm_Perplexity |
-| -------------------------------- | ------- | -------- | --- | -------- | ----------- | ------ | ------------------ | -------------- | -------------- | ------------------- |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | accuracy | 200 | 0.7300   | 0.7300      | 0.8410 | 0.1450             | 0.0920         | 0.8120         | 0.6230              |
+| Model                            | Dataset | Quality  | N   | Estimator   | Accuracy | MeanQuality | AUROC  | ECE   | PRR    | PRR_norm |
+| -------------------------------- | ------- | -------- | --- | ----------- | -------- | ----------- | ------ | ----- | ------ | -------- |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | accuracy | 200 | Perplexity | 0.7300   | 0.7300      | 0.8410 | 0.092 | 0.8120 | 0.6230   |
 ```
 
 ### Интерпретация результата:
 
 - **Accuracy = 0.73** — модель правильно ответила на 73% задач GSM8K.
-- **PRR_norm_Perplexity = 0.623** — оценщик Perplexity значительно лучше случайного в задаче отклонения неправильных ответов (62.3% от oracle).
+- **PRR_norm = 0.623** — оценщик Perplexity значительно лучше случайного в задаче отклонения неправильных ответов (62.3% от oracle).
 - **AUROC = 0.841** — хорошее разделение правильных/неправильных по уверенности.
-- **ECE_Perplexity = 0.092** — умеренная калибровка; уверенность (Perplexity) немного систематически отклоняется от реальной точности.
-- **ECE_AttentionScore = 0.145** — калибровка по attention хуже, чем по perplexity.
+- **ECE = 0.092** — умеренная калибровка; уверенность (Perplexity) немного систематически отклоняется от реальной точности.
+- **ECE = 0.145** — калибровка по attention хуже, чем по perplexity.
 
 ### Сравнительная таблица: что хорошо, что плохо
 
 | Метрика | Отлично | Хорошо | Умеренно | Плохо |
 |---|---|---|---|---|
 | Accuracy | > 0.90 | 0.70 – 0.90 | 0.50 – 0.70 | < 0.50 |
-| PRR_norm_{UE} | > 0.80 | 0.50 – 0.80 | 0.20 – 0.50 | < 0.20 |
+| PRR_norm | > 0.80 | 0.50 – 0.80 | 0.20 – 0.50 | < 0.20 |
 | AUROC | > 0.90 | 0.75 – 0.90 | 0.60 – 0.75 | < 0.60 |
 | ECE | < 0.03 | 0.03 – 0.08 | 0.08 – 0.15 | > 0.15 |
 

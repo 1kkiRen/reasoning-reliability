@@ -32,11 +32,13 @@ class MetricContext:
     preds: List[str]
     golds: List[str]
     log_likelihoods: List[List[float]]
+    input_texts: Optional[List[str]] = None     # исходные промпты (нужны для некоторых UE)
     quality_metric_name: str = "accuracy"       # "accuracy" | "bertscore"
     bert_scorer: Any = None
     auroc_threshold: float = 0.5
     extra_stats: Optional[Dict[str, Any]] = None
     args: Any = None                            # argparse.Namespace (параметры CLI)
+    model: Any = None                           # модель (если нужна UE-оценщику)
 
     # --- словарь статистики lm-polygraph (создается единожды, используется совместно) ---
     stats: Dict[str, Any] = field(default_factory=dict)
@@ -49,6 +51,7 @@ class MetricContext:
     binary_quality: Optional[np.ndarray] = None
     uncertainty: Optional[np.ndarray] = None    # оценка неопределённости по перплексии
     uncertainty_name: Optional[str] = None      # имя используемого оценщика UE (например, Perplexity)
+    estimator_name: Optional[str] = None        # человекочитаемое имя UE для вывода
 
 
 # -- абстрактный модуль метрики ---------------------------------------------

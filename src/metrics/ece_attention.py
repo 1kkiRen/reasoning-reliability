@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 
@@ -32,7 +32,7 @@ class ECEAttentionMetric(MetricModule):
 
     @property
     def columns(self) -> List[str]:
-        return ["ECE_AttentionScore"]
+        return ["ECE"]
 
     def add_cli_args(self, parser) -> None:
         parser.add_argument(
@@ -52,24 +52,27 @@ class ECEAttentionMetric(MetricModule):
 
     def compute(self, ctx: MetricContext) -> Dict[str, Optional[float]]:
         if ctx.args and not getattr(ctx.args, "attention_score", True):
-            return {"ECE_AttentionScore": None}
+            return {"ECE": None}
         if not _AVAILABLE:
-            return {"ECE_AttentionScore": None}
-
-        required_keys = {"greedy_tokens", "forwardpass_attention_weights"}
-        if not required_keys.issubset(ctx.stats):
-            return {"ECE_AttentionScore": None}
+            return {"ECE": None}
         if ctx.binary_quality is None:
-            return {"ECE_AttentionScore": None}
+            return {"ECE": None}
 
         try:
-            layer = getattr(ctx.args, "_attention_score_layer", None) if ctx.args else None
-            est = AttentionScore(layer=layer)
-            ue = est(ctx.stats)
+            # Если UE уже посчитан как AttentionScore — используем его.
+            if ctx.uncertainty is not None and (ctx.uncertainty_name or "").startswith("AttentionScore"):
+                ue = ctx.uncertainty
+            else:
+                required_keys = {"greedy_tokens", "forwardpass_attention_weights"}
+                if not required_keys.issubset(ctx.stats):
+                    return {"ECE": None}
+                layer = getattr(ctx.args, "_attention_score_layer", None) if ctx.args else None
+                est = AttentionScore(layer=layer)
+                ue = est(ctx.stats)
 
             if np.all(np.isnan(ue)):
                 logger.warning("AttentionScore produced all-NaN scores; ECE set to None.")
-                return {"ECE_AttentionScore": None}
+                return {"ECE": None}
 
             ece = ECE(normalize=True)
             val = float(ece(ue.tolist(), ctx.binary_quality.tolist()))
@@ -77,4 +80,4 @@ class ECEAttentionMetric(MetricModule):
             logger.warning("AttentionScore ECE computation failed: %s", exc)
             val = None
 
-        return {"ECE_AttentionScore": val}
+        return {"ECE": val}

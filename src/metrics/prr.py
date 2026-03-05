@@ -39,15 +39,10 @@ class PRRMetric(MetricModule):
         )
 
     def compute(self, ctx: MetricContext) -> Dict[str, Optional[float]]:
-        ue_name = getattr(ctx, "uncertainty_name", None) or "uncertainty"
-        prr_key = f"PRR_{ue_name}"
-        prr_norm_key = f"PRR_norm_{ue_name}"
-        self._columns = [prr_key, prr_norm_key]
-
         if ctx.args and not getattr(ctx.args, "prr", True):
-            return {prr_key: None, prr_norm_key: None}
+            return {"PRR": None, "PRR_norm": None}
         if ctx.quality_scores is None or ctx.uncertainty is None:
-            return {prr_key: None, prr_norm_key: None}
+            return {"PRR": None, "PRR_norm": None}
 
         prr_metric = PredictionRejectionArea()
         target = ctx.quality_scores.tolist()
@@ -69,4 +64,4 @@ class PRRMetric(MetricModule):
             except Exception:
                 pass
 
-        return {prr_key: prr_val, prr_norm_key: prr_norm}
+        return {"PRR": prr_val, "PRR_norm": prr_norm}
