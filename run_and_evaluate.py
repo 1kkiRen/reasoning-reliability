@@ -1,4 +1,5 @@
 import argparse
+import copy
 import math
 import random
 import sys
@@ -16,6 +17,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAn
 import src.polygraph_setup
 
 from lm_polygraph.generation_metrics.bert_score import BertScoreMetric
+from lm_polygraph.utils.model import WhiteboxModel
 
 # -- модули проекта ---------------------------------------------------------
 from src.answer_utils import extract_boxed_content, parse_gold_answer
@@ -28,7 +30,13 @@ from src.config_loader import (
 )
 from src.formatting import fmt, render_latex, render_markdown
 from src.generation import generate_batch, resolve_dtype
-from src.metrics import MetricContext, get_all_columns, get_metrics
+from src.metrics import MetricContext, get_metrics
+from src.ue_estimators import (
+    compute_uncertainty,
+    ece_metric_for_ue,
+    list_supported_estimators,
+    ue_requires_whitebox,
+)
 
 QUALITY_METRICS = ["accuracy", "bertscore"]
 
@@ -81,6 +89,10 @@ def parse_args() -> argparse.Namespace:
         "--quality-metric", choices=QUALITY_METRICS, default="accuracy",
         help="Quality metric: 'accuracy' or 'bertscore'.",
     )
+    p.add_argument(
+        "--ue-estimators", type=str, default=None,
+        help="Comma-separated UE estimators (e.g., 'perplexity,maxprob,p_true').",
+    )
     p.add_argument("--bertscore-lang", default="en")
     p.add_argument(
         "--auroc-threshold", type=float, default=0.5,
@@ -96,6 +108,25 @@ def parse_args() -> argparse.Namespace:
         metric.add_cli_args(p)
 
     return p.parse_args()
+
+
+def _parse_ue_estimators(raw: Optional[str]) -> List[str]:
+    if raw is None:
+        return ["perplexity"]
+    items = [x.strip() for x in raw.split(",") if x.strip()]
+    if not items:
+        supported = ", ".join(list_supported_estimators())
+        raise ValueError(f"--ue-estimators пустой. Доступные: {supported}.")
+    # Убираем дубликаты, сохраняя порядок.
+    seen = set()
+    result: List[str] = []
+    for item in items:
+        key = item.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+    return result
 
 
 # -- основная функция -------------------------------------------------------
@@ -256,10 +287,18 @@ def main() -> None:
         attention_score_layer = 0
     args._attention_score_layer = attention_score_layer
 
-    # -- очистка памяти GPU --
-    print("Generation done. Freeing GPU memory...", file=sys.stderr)
-    del model
-    torch.cuda.empty_cache()
+    # -- UE-оценщики для расчёта метрик --
+    ue_list = _parse_ue_estimators(args.ue_estimators)
+    multi_ue = args.ue_estimators is not None
+    need_whitebox = any(ue_requires_whitebox(x) for x in ue_list)
+
+    # -- очистка памяти GPU (если модель больше не нужна) --
+    if not need_whitebox:
+        print("Generation done. Freeing GPU memory...", file=sys.stderr)
+        del model
+        torch.cuda.empty_cache()
+    else:
+        print("Generation done. Keeping model for UE computation...", file=sys.stderr)
 
     # -- отложенная инициализация BERTScore --
     bert_scorer = None
@@ -289,44 +328,115 @@ def main() -> None:
             file=sys.stderr,
         )
 
+    whitebox_model: Optional[WhiteboxModel] = None
+    if need_whitebox:
+        whitebox_model = WhiteboxModel(model=model, tokenizer=tokenizer, model_path=model_name)
+
     # -- запуск метрик --
     t_metrics_start = time.perf_counter()
     print("Computing metrics...", file=sys.stderr)
-    ctx = MetricContext(
+    base_ctx = MetricContext(
         preds=preds,
         golds=golds,
         log_likelihoods=log_likelihoods,
+        input_texts=all_prompts,
         quality_metric_name=args.quality_metric,
         bert_scorer=bert_scorer,
         auroc_threshold=args.auroc_threshold,
         extra_stats=extra_stats if extra_stats else None,
         args=args,
+        model=whitebox_model,
     )
 
-    all_results: Dict[str, Optional[float]] = {}
-    for metric in get_metrics():
-        t_m = time.perf_counter()
-        result = metric.compute(ctx)
-        print(f"[TIMER] Metric {metric.__class__.__name__}: {time.perf_counter() - t_m:.2f}s", file=sys.stderr)
-        all_results.update(result)
+    metrics = get_metrics()
+    quality_metric = next((m for m in metrics if m.name == "quality"), None)
+    if quality_metric is None:
+        raise RuntimeError("QualityMetric not found in metrics registry.")
+
+    # Сначала считаем качество один раз.
+    t_m = time.perf_counter()
+    quality_results = quality_metric.compute(base_ctx)
+    print(f"[TIMER] Metric {quality_metric.__class__.__name__}: {time.perf_counter() - t_m:.2f}s", file=sys.stderr)
+
+    # Остальные метрики считаем для каждого UE-оценщика.
+    metrics_rest = [m for m in metrics if m is not quality_metric]
+
+    metric_columns: List[str] = []
+    row_results_list: List[Dict[str, Optional[float]]] = []
+    estimator_labels: List[str] = []
+
+    for ue_name in ue_list:
+        ctx = copy.copy(base_ctx)
+        ctx.stats = dict(base_ctx.stats)
+        ctx.uncertainty = None
+        ctx.uncertainty_name = None
+
+        try:
+            estimator_label = compute_uncertainty(
+                ctx,
+                ue_name,
+                whitebox_model=whitebox_model,
+                attention_layer=attention_score_layer,
+            )
+        except Exception as exc:
+            print(f"WARNING: UE '{ue_name}' failed: {exc}", file=sys.stderr)
+            estimator_label = ue_name
+            ctx.uncertainty = None
+            ctx.uncertainty_name = ue_name
+
+        ctx.estimator_name = estimator_label
+
+        row_results: Dict[str, Optional[float]] = dict(quality_results)
+        ece_name = ece_metric_for_ue(ue_name)
+        metrics_for_ue = [
+            m for m in metrics_rest
+            if not m.name.startswith("ece_") or m.name == ece_name
+        ]
+        for metric in metrics_for_ue:
+            t_m = time.perf_counter()
+            result = metric.compute(ctx)
+            print(f"[TIMER] Metric {metric.__class__.__name__}: {time.perf_counter() - t_m:.2f}s", file=sys.stderr)
+            row_results.update(result)
+
+        row_results_list.append(row_results)
+        estimator_labels.append(estimator_label)
+        for key in row_results.keys():
+            if key not in metric_columns:
+                metric_columns.append(key)
+
     print(f"[TIMER] Total metrics: {time.perf_counter() - t_metrics_start:.2f}s", file=sys.stderr)
+
+    if need_whitebox:
+        print("Metrics done. Freeing GPU memory...", file=sys.stderr)
+        del model
+        torch.cuda.empty_cache()
 
     # -- генерация таблицы --
     d = args.digits
-    metric_columns = get_all_columns()
-    headers = ["Model", "Dataset", "Quality", "N"] + metric_columns
-    row_values = [model_name, args.dataset, args.quality_metric, str(len(preds))]
-    row_values += [fmt(all_results.get(col), d) for col in metric_columns]
-    rows = [row_values]
+    headers = ["Model", "Dataset", "Quality", "N"]
+    if multi_ue:
+        headers.append("Estimator")
+    headers += metric_columns
+
+    rows: List[List[str]] = []
+    for estimator_label, row_results in zip(estimator_labels, row_results_list):
+        row_values = [model_name, args.dataset, args.quality_metric, str(len(preds))]
+        if multi_ue:
+            row_values.append(estimator_label)
+        row_values += [fmt(row_results.get(col), d) for col in metric_columns]
+        rows.append(row_values)
 
     table = render_latex(headers, rows) if args.format == "latex" else render_markdown(headers, rows)
 
     # -- итоги --
     n_correct = sum(1 for p, g in zip(preds, golds) if p.strip() == g.strip())
     print(f"\n  Examples: {len(preds)}, Correct (exact): {n_correct}", file=sys.stderr)
-    for col in metric_columns:
-        val = all_results.get(col)
-        print(f"  {col}: {fmt(val, 4)}", file=sys.stderr)
+    for estimator_label, row_results in zip(estimator_labels, row_results_list):
+        if multi_ue:
+            print(f"  Estimator: {estimator_label}", file=sys.stderr)
+        for col in metric_columns:
+            val = row_results.get(col)
+            print(f"  {col}: {fmt(val, 4)}", file=sys.stderr)
     print(file=sys.stderr)
 
     if args.output:

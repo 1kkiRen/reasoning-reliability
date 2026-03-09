@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 
 class PRRMetric(MetricModule):
+    def __init__(self) -> None:
+        self._columns = ["PRR", "PRR_norm"]
 
     @property
     def name(self) -> str:
@@ -24,7 +26,7 @@ class PRRMetric(MetricModule):
 
     @property
     def columns(self) -> List[str]:
-        return ["PRR", "PRR_norm"]
+        return self._columns
 
     def add_cli_args(self, parser) -> None:
         parser.add_argument(
