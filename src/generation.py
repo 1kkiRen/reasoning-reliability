@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import logging
 import math
-import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,6 +14,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+
+logger = logging.getLogger(__name__)
 
 
 # -- вспомогательная функция для dtype --------------------------------------
@@ -125,7 +127,7 @@ def generate_batch(
             )
             for prompt in prompts
         ]
-        print(f"  [TIMER:gen] chat_template formatting: {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+        logger.info("TIMER chat_template formatting: %.3fs", time.perf_counter() - t0)
     else:
         formatted_prompts = prompts
 
@@ -133,7 +135,7 @@ def generate_batch(
     inputs = tokenizer(
         formatted_prompts, return_tensors="pt", padding=True, truncation=False,
     ).to(model.device)
-    print(f"  [TIMER:gen] tokenization + to(device): {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+    logger.info("TIMER tokenization + to(device): %.3fs", time.perf_counter() - t0)
 
     t0 = time.perf_counter()
     with torch.no_grad():
@@ -146,7 +148,7 @@ def generate_batch(
             return_dict_in_generate=True,
             output_scores=True,
         )
-    print(f"  [TIMER:gen] model.generate: {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+    logger.info("TIMER model.generate: %.3fs", time.perf_counter() - t0)
 
     t0 = time.perf_counter()
     scores = outputs.scores or []
@@ -183,12 +185,15 @@ def generate_batch(
         )
         results.append(br)
 
-    print(f"  [TIMER:gen] log-prob extraction: {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+    logger.info("TIMER log-prob extraction: %.3fs", time.perf_counter() - t0)
 
     if collect_attention:
+        # Перед циклом сбора attention даём CUDA-аллокатору шанс вернуть память
+        # после model.generate с большим батчем.
+        torch.cuda.empty_cache()
         t0 = time.perf_counter()
         results = _attach_attention_maps(model, tokenizer, prompts, results)
-        print(f"  [TIMER:gen] attention collection: {time.perf_counter() - t0:.3f}s", file=sys.stderr)
+        logger.info("TIMER attention collection: %.3fs", time.perf_counter() - t0)
 
     return results
 
@@ -242,33 +247,58 @@ def _attach_attention_maps(
             "Example %d: total_len=%d, prompt_len=%d, gen_len=%d, token_ids_len=%d",
             idx, total_len, prompt_len, gen_len, len(br.token_ids),
         )
-        print(
-            f"[ATTN_DEBUG] Example {idx}: total_len={total_len}, "
-            f"prompt_len={prompt_len}, gen_len={gen_len}, "
-            f"token_ids_len={len(br.token_ids)}",
-            file=sys.stderr,
+        logger.debug(
+            "ATTN example %d: total_len=%d, prompt_len=%d, gen_len=%d, token_ids_len=%d",
+            idx, total_len, prompt_len, gen_len, len(br.token_ids),
         )
 
+        # Используем hook чтобы хватать внимание только среднего слоя.
+        # output_attentions=True без хука хранит все слои одновременно на GPU —
+        # для длинных последовательностей это может быть десятки GB.
+        num_layers = model.config.num_hidden_layers
+        target_layer = num_layers // 2
+        captured: list = []
+
+        def _hook(module: Any, inp: Any, out: Any) -> None:  # noqa: ANN401
+            # Qwen2DecoderLayer возвращает (hidden_states, self_attn_weights)
+            # при output_attentions=True. self_attn_weights — индекс 1.
+            if len(captured) == 0 and len(out) > 1 and out[1] is not None:
+                captured.append(out[1].detach().cpu().float())
+
+        # Регистрируем hook на целевой слой
+        layers = model.model.layers  # type: ignore[attr-defined]
+        handle = layers[target_layer].register_forward_hook(_hook)
+
         t_fwd = time.perf_counter()
-        with torch.no_grad():
-            fwd = model(**enc_full, output_attentions=True)
+        try:
+            with torch.no_grad():
+                # use_cache=False: не создаём KV-кэш (экономия памяти).
+                # output_attentions=True: слой вычисляет веса внимания;
+                # hook хватает только средний слой и сразу переносит его на CPU.
+                model(**enc_full, output_attentions=True, use_cache=False)
+        finally:
+            handle.remove()
         t_fwd_sum += time.perf_counter() - t_fwd
 
+        if not captured:
+            logging.warning(
+                "Hook не захватил attention для примера %d —слой %d. Пропускаем.",
+                idx, target_layer,
+            )
+            br.attention = None
+            continue
         t_pp = time.perf_counter()
-        # Берём только средний слой — избегаем хранения всех слоёв в памяти
-        mid_layer_idx = len(fwd.attentions) // 2
-        attn = fwd.attentions[mid_layer_idx][0].cpu().float().numpy()  # (heads, seq, seq)
-        del fwd
-        torch.cuda.empty_cache()
+        # captured[0]: Tensor (1, heads, seq, seq) on CPU, float32
+        attn = captured[0][0].numpy()  # → (heads, seq, seq)
+        del captured[:]
         attn = attn[np.newaxis, :, :, :].astype(np.float32)  # (1, heads, seq, seq)
 
         nan_pct = 100 * np.isnan(attn).sum() / attn.size
         diag_sample = np.diag(attn[0, 0, :, :])
         diag_valid_pct = 100 * np.sum(~np.isnan(diag_sample) & (diag_sample > 0)) / len(diag_sample)
-        print(
-            f"[ATTN_DEBUG] Attention shape: {attn.shape}, dtype={attn.dtype}, "
-            f"NaN%={nan_pct:.1f}, diag_valid%={diag_valid_pct:.1f}",
-            file=sys.stderr,
+        logger.debug(
+            "ATTN shape: %s, dtype=%s, NaN%%=%.1f, diag_valid%%=%.1f",
+            attn.shape, attn.dtype, nan_pct, diag_valid_pct,
         )
 
         if diag_valid_pct == 0:
@@ -288,10 +318,9 @@ def _attach_attention_maps(
 
         gen_diag = np.diag(attn_gen[0, 0, :, :])
         gen_diag_valid_pct = 100 * np.sum(~np.isnan(gen_diag) & (gen_diag > 0)) / max(len(gen_diag), 1)
-        print(
-            f"[ATTN_DEBUG] Generated attention shape: {attn_gen.shape}, "
-            f"diag_valid%={gen_diag_valid_pct:.1f}, sample={gen_diag[:5]}",
-            file=sys.stderr,
+        logger.debug(
+            "ATTN gen shape: %s, diag_valid%%=%.1f, sample=%s",
+            attn_gen.shape, gen_diag_valid_pct, gen_diag[:5],
         )
 
         if gen_diag_valid_pct == 0:
@@ -311,10 +340,8 @@ def _attach_attention_maps(
         t_postprocess_sum += time.perf_counter() - t_pp
         n_processed += 1
 
-    print(
-        f"  [TIMER:attn] {n_processed} examples: "
-        f"forward={t_fwd_sum:.2f}s, postprocess={t_postprocess_sum:.2f}s, "
-        f"total={time.perf_counter() - t_attn_total:.2f}s",
-        file=sys.stderr,
+    logger.info(
+        "TIMER attn %d examples: forward=%.2fs, postprocess=%.2fs, total=%.2fs",
+        n_processed, t_fwd_sum, t_postprocess_sum, time.perf_counter() - t_attn_total,
     )
     return results
