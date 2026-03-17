@@ -485,6 +485,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore |
 | `--ue-estimators` | `perplexity` | UE-оценщики (через запятую), например `perplexity,maxprob,p_true` |
 | `--batch-size` | `32` | Размер батча |
+| `--p-true-batch-size` | `8` | Размер микробатча для расчёта `P(True)` (уменьшайте при OOM на 7B+) |
 | `--format` | `markdown` | Формат вывода |
 | `--digits` | `4` | Число десятичных знаков |
 | `--output` | `None` | Файл для записи таблицы |
@@ -498,6 +499,11 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--prr` / `--no-prr` | Включить/выключить PRR |
 | `--auroc` / `--no-auroc` | Включить/выключить AUROC |
 | `--ece` / `--no-ece` | Включить/выключить ECE |
+
+**Примечание по памяти для `P(True)`:**
+- `--batch-size` влияет на этап генерации.
+- `--p-true-batch-size` влияет только на этап расчёта `P(True)` в `compute_uncertainty()`;
+  уменьшайте до `4`/`2`, если возникает CUDA OOM.
 
 ### Алгоритм `main()`
 
@@ -514,7 +520,9 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 8. Greedy-генерация батчами:
    - generate_batch() -> BatchResult (text, log_probs, attention...)
    - extract_boxed_content() -> извлечение ответа
-9. Освобождение GPU (del model + torch.cuda.empty_cache())
+9. Условное освобождение GPU:
+   - если `p_true` не нужен: освобождает память сразу после генерации
+   - если `p_true` нужен: оставляет модель до завершения UE-метрик
 10. [Опционально] Загрузка BERTScore модели
 11. Создание MetricContext
 12. Последовательный запуск всех метрик (в порядке order):
@@ -527,8 +535,11 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 Скрипт аккуратно управляет GPU:
 1. Генерация (основная модель на GPU).
-2. `del model` + `torch.cuda.empty_cache()` — освобождение памяти.
-3. Загрузка BERTScore (меньше RAM, чем основная модель).
+2. Если `p_true` **не нужен**: после генерации делает `del model` + `torch.cuda.empty_cache()`.
+3. Если `p_true` **нужен**: держит модель до этапа UE, затем освобождает память после расчёта метрик.
+4. Для `P(True)` используется отдельный микробатч `--p-true-batch-size`,
+   что снижает пик VRAM на этапе PromptCalculator.
+5. Загрузка BERTScore выполняется отложенно и не требует столько VRAM, как основная LLM.
 
 ---
 
@@ -743,6 +754,7 @@ ECE = 0.20×0.07 + 0.15×0.03 + 0.25×0.02 + 0.20×0.02 + 0.20×0.04
 | ECE-вариант | Оценщик UE | Модуль | Когда доступен |
 |---|---|---|---|
 | ECE-Perplexity | Perplexity | `src/metrics/ece_perplexity.py` | Всегда |
+| ECE-PTrue | PTrue | `src/metrics/ece_p_true.py` | При `--ue-estimators` с `p_true` и доступной whitebox-модели |
 | ECE (AttentionScore) | AttentionScore | `src/metrics/ece_attention.py` | При `--collect-attention` |
 
 ---
@@ -828,6 +840,17 @@ python run_and_evaluate.py \
   --batch-size 8 \
   --collect-attention \
   --output results.txt
+```
+
+### Запуск с PTrue (с защитой от OOM):
+
+```bash
+python run_and_evaluate.py \
+  --dataset gsm8k \
+  --model-config qwen2_5_math_7b \
+  --ue-estimators perplexity,maxprob,p_true \
+  --p-true-batch-size 4 \
+  --limit 100
 ```
 
 ### Запуск без PRR и AUROC:

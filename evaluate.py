@@ -22,7 +22,11 @@
         --generations results/gsm8k_7b.json \\
         --model Qwen/Qwen2.5-Math-7B-Instruct \\
         --model-config qwen2_5_math_7b \\
+        --p-true-batch-size 4 \\
         --output results/gsm8k_7b_metrics.md
+
+Если при расчёте P_true на больших моделях возникает CUDA OOM,
+уменьшите `--p-true-batch-size` (например, до 4 или 2).
 """
 
 from __future__ import annotations
@@ -163,6 +167,12 @@ def parse_args() -> argparse.Namespace:
                    help="HF-имя или путь к модели (нужно только для P_true).")
     p.add_argument("--model-config", default=None, choices=available_models,
                    help="Конфиг модели из configs/model/ (нужно только для P_true).")
+    p.add_argument(
+        "--p-true-batch-size",
+        type=int,
+        default=8,
+        help="Размер микробатча для расчёта P(True) через PromptCalculator.",
+    )
 
     # -- качество --
     p.add_argument(
@@ -270,6 +280,7 @@ def main() -> None:
         _attention_score_layer=0,
         quality_metric=args.quality_metric,
         auroc_threshold=args.auroc_threshold,
+        p_true_batch_size=args.p_true_batch_size,
     )
 
     # -- дополнительная статистика для attention --

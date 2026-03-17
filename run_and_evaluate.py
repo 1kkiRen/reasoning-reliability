@@ -99,6 +99,12 @@ def parse_args() -> argparse.Namespace:
         help="BERTScore binarization threshold for AUROC.",
     )
     p.add_argument("--batch-size", type=int, default=32, help="Batch size.")
+    p.add_argument(
+        "--p-true-batch-size",
+        type=int,
+        default=8,
+        help="Размер микробатча для расчёта P(True) через PromptCalculator.",
+    )
     p.add_argument("--format", choices=["markdown", "latex"], default="markdown")
     p.add_argument("--digits", type=int, default=4)
     p.add_argument("--output", type=str, default=None, help="Write table to file.")
