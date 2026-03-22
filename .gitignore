@@ -12,3 +12,4 @@ env/
 results/old/
 
 *.log
+*npz

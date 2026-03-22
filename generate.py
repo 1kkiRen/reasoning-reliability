@@ -269,7 +269,7 @@ def main() -> None:
     # -- генерация с автоопределением размера батча по VRAM --
     PROBE_BATCH_SIZE = 16      # размер пробного батча
     TARGET_FILL      = 0.75   # целевая загрузка VRAM
-    OOM_STEP         = 15      # процент уменьшения батча при OOM
+    OOM_STEP         = 17      # процент уменьшения батча при OOM
 
     preds: List[str] = []
     raw_texts: List[str] = []
