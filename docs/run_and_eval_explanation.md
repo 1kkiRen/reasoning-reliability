@@ -1,4 +1,4 @@
-# Детальная документация: пайплайн `run_and_evaluate.py`
+# Детальная документация: пайплайн генерации и оценки
 
 ## Оглавление
 
@@ -8,9 +8,10 @@
 4. [Регистрация пакетов lm-polygraph](#4-регистрация-пакетов-lm-polygraph)
 5. [Извлечение ответов (`src/answer_utils.py`)](#5-извлечение-ответов-srcanswer_utilspy)
 6. [Генерация текста (`src/generation.py`)](#6-генерация-текста-srcgenerationpy)
+   - 6.5 [Оценщики неопределённости (`src/ue_estimators.py`)](#65-%D0%BE%D1%86%D0%B5%D0%BD%D1%89%D0%B8%D0%BA%D0%B8-%D0%BD%D0%B5%D0%BE%D0%BF%D1%80%D0%B5%D0%B4%D0%B5%D0%BB%D1%91%D0%BD%D0%BD%D0%BE%D1%81%D1%82%D0%B8-srcue_estimatorspy)
 7. [Модули метрик (`src/metrics/`)](#7-модули-метрик-srcmetrics)
 8. [Форматирование вывода (`src/formatting.py`)](#8-форматирование-вывода-srcformattingpy)
-9. [CLI и точка входа `main()` (`run_and_evaluate.py`)](#9-cli-и-точка-входа-main-run_and_evaluatepy)
+9. [CLI и точки входа: `generate.py` и `evaluate.py`](#9-cli-и-точки-входа-generatepy-и-evaluatepy)
 10. [Интерпретация метрик с примерами](#10-интерпретация-метрик-с-примерами)
 11. [Как добавить / убрать метрику](#11-как-добавить--убрать-метрику)
 12. [Полный пример запуска и разбор выходных данных](#12-полный-пример-запуска-и-разбор-выходных-данных)
@@ -42,7 +43,9 @@
 ### Файловая структура
 
 ```
-run_and_evaluate.py          ← точка входа: CLI, загрузка модели/данных, оркестрация
+generate.py                  ← генерация: CLI, загрузка модели, авто-батч по VRAM, сохранение JSON
+evaluate.py                  ← оценка: загрузка генераций, UE-оценщики, метрики, таблица
+run_and_evaluate.py          ← устаревший монолитный скрипт (generation + evaluation вместе)
 
 src/                         ← основной пакет библиотеки
   __init__.py
@@ -50,7 +53,8 @@ src/                         ← основной пакет библиотек�
   config_loader.py           ← загрузка YAML-конфигов
   answer_utils.py            ← extract_boxed_content(), parse_gold_answer()
   formatting.py              ← render_markdown(), render_latex(), fmt()
-  generation.py              ← generate_one(), generate_batch(), BatchResult, resolve_dtype()
+  generation.py              ← generate_one(), generate_batch(), BatchResult, _attach_attention_maps()
+  ue_estimators.py           ← compute_uncertainty(), ece_metric_for_ue(), ue_requires_whitebox()
   metrics/                   ← плагинная система метрик (авто-обнаружение)
     __init__.py              ← реестр: discover_metrics(), get_metrics(), get_all_columns()
     base.py                  ← MetricContext (общий контекст) + MetricModule (абстрактный класс)
@@ -63,13 +67,14 @@ src/                         ← основной пакет библиотек�
 
 configs/                     ← YAML-конфигурации
   dataset/                   ← gsm8k.yaml, math500.yaml
-  model/                     ← qwen2_5_math_1_5b.yaml, qwen2_5_math_7b.yaml
+  model/                     ← qwen2_5_math_1_5b.yaml, qwen2_5_math_7b.yaml, ...
   prompt/                    ← qwen_math.yaml
   runtime/                   ← default.yaml
   server/                    ← vllm_local.yaml
 
 scripts/                     ← запускающие скрипты
-  run_eval.sh                ← пример batch-запуска экспериментов
+  run_all.sh                 ← batch-запуск generate.py + evaluate.py для всех моделей
+  run_eval.sh                ← устаревший batch-запуск run_and_evaluate.py
 
 docs/                        ← документация
   run_and_eval_explanation.md
@@ -96,6 +101,13 @@ lm-polygraph/                ← vendored lm-polygraph (submodule)
 | `estimators.attention_score` | `AttentionScore` | Оценщик на основе attention-весов |
 | `generation_metrics.accuracy` | `AccuracyMetric` | Метрика точности (exact match) |
 | `generation_metrics.bert_score` | `BertScoreMetric` | Метрика BERTScore |
+| `estimators.perplexity` | `Perplexity` | Оценщик неопределённости на основе перплексии |
+| `estimators.max_probability` | `MaximumSequenceProbability` | Оценщик на основе максимальной вероятности последовательности |
+| `estimators.p_true` | `PTrue` | Prompted-оценщик (нужна whitebox-модель) |
+| `estimators.attention_score` | `AttentionScore` | Оценщик на основе attention-весов |
+| `generation_metrics.accuracy` | `AccuracyMetric` | Метрика точности (exact match) |
+| `generation_metrics.bert_score` | `BertScoreMetric` | Метрика BERTScore |
+| `stat_calculators.prompt` | `PromptCalculator` | Вычисляет p_true-статистику для whitebox-моделей |
 | `ue_metrics.pred_rej_area` | `PredictionRejectionArea` | PRR-метрика |
 | `ue_metrics.roc_auc` | `ROCAUC` | AUROC-метрика |
 | `ue_metrics.ece` | `ECE` | Expected Calibration Error |
@@ -144,11 +156,13 @@ class MetricContext:
     preds: List[str]                    # предсказания модели
     golds: List[str]                    # эталонные ответы
     log_likelihoods: List[List[float]]  # log-probs для каждого токена
+    input_texts: Optional[List[str]]    # исходные промпты (нужны для PTrue и stats)
     quality_metric_name: str            # "accuracy" | "bertscore"
     bert_scorer: Any                    # BertScoreMetric (или None)
     auroc_threshold: float              # порог бинаризации для BERTScore
     extra_stats: Optional[Dict]         # доп. статистика (attention, tokens)
     args: Any                           # argparse.Namespace (CLI-флаги)
+    model: Any                          # WhiteboxModel (нужен для PTrue; иначе None)
 
     # --- lm-polygraph stats dict (строится однократно) ---
     stats: Dict[str, Any]
@@ -159,10 +173,12 @@ class MetricContext:
     quality_scores: Optional[np.ndarray]
     mean_quality: Optional[float]
     binary_quality: Optional[np.ndarray]
-    uncertainty: Optional[np.ndarray]    # Perplexity UE
+    uncertainty: Optional[np.ndarray]    # оценка неопределённости активного UE-оценщика
+    uncertainty_name: Optional[str]      # имя оценщика, например "Perplexity"
+    estimator_name: Optional[str]        # человекочитаемое имя для столбца "Estimator"
 ```
 
-Модуль `QualityMetric` (order=0) запускается первым и заполняет `accuracy_scores`, `quality_scores`, `binary_quality`, `uncertainty`. Последующие модули (PRR, AUROC, ECE) используют эти поля.
+Модуль `QualityMetric` (order=0) запускается первым и заполняет `accuracy_scores`, `quality_scores`, `binary_quality`. Начальное значение `uncertainty` он también записывает (Perplexity), но при запуске `main()` поле впоследствии перезаписывается через `compute_uncertainty()` для каждого UE-оценщика отдельно. Последующие модули (PRR, AUROC, ECE) читают `ctx.uncertainty` и `ctx.uncertainty_name`.
 
 ### `MetricModule` — абстрактный интерфейс
 
@@ -324,24 +340,69 @@ class BatchResult:
 
 ### `_attach_attention_maps(model, tokenizer, prompts, results) -> List[BatchResult]`
 
-**Сбор attention-карт** через отдельный forward pass.
+**Сбор attention-карт** через отдельный forward pass с hook'ом на средний слой.
 
 **Зачем отдельный forward pass:** `model.generate()` не возвращает внимания по всей последовательности (промпт + генерация). Нужен полный forward pass по `prompt + generated_text`.
 
+**Почему hook вместо `output_attentions=True` на все слои:** хранение всех attention-тензоров на GPU одновременно может потребовать сотни GB для длинных последовательностей. Hook перехватывает только один средний слой и немедленно переносит тензор на CPU.
+
 **Алгоритм (для каждого примера):**
-1. Конкатенирует промпт и сгенерированный текст.
-2. Токенизирует полную последовательность.
-3. Выполняет `model(**enc_full, output_attentions=True)`.
-4. Из `fwd.attentions` (tuple по слоям, каждый — `(batch, heads, seq, seq)`):
-   - Стекает в 5D тензор `(layers, batch, heads, seq, seq)`.
-   - Берёт только **средний слой** (для экономии RAM).
-   - Вырезает attention только по сгенерированным токенам: `attn[:, :, prompt_len:, prompt_len:]`.
-5. Проверяет валидность (NaN на диагонали, совпадение размерностей).
+1. Конкатенирует промпт и сгенерированный текст; токенизирует полную последовательность.
+2. Определяет целевой слой: `target_layer = num_hidden_layers // 2` (средний слой).
+3. Регистрирует `register_forward_hook` на `model.model.layers[target_layer]`:
+   - Hook захватывает `out[1]` — self-attention weights, присутствующий при `output_attentions=True`.
+   - Немедленно переносит тензор на CPU: `.detach().cpu().float()`.
+4. Выполняет `model(**enc_full, output_attentions=True, use_cache=False)`.
+5. Удаляет hook. Результат в `captured[0]`: `(1, heads, seq, seq)` на CPU.
+6. Вырезает attention только по сгенерированным токенам: `attn[:, :, prompt_len:, prompt_len:]`.
+7. Проверяет валидность:
+   - NaN на диагонали: если 0% валидных элементов — `br.attention = None`.
+   - Shape mismatch — `br.attention = None`.
 
 **Важные детали:**
-- Обрабатывается **по одному примеру** (а не батчем), чтобы не получить OOM.
-- При `--collect-attention` основной скрипт отключает `sliding_window` в конфиге модели и переключает на `eager` attention (иначе Qwen2.5 использует sliding window и внимание содержит NaN-ы за пределами окна).
-- Автоматически переключается на `bfloat16` для надёжности (float16 может давать NaN в attention).
+- Обрабатывается **по одному примеру** (не батчем) — каждый имеет свою длину последовательности.
+- `generate.py` отключает `sliding_window` в конфиге модели и принудительно переключает на `eager` attention (иначе Qwen2.5 использует FlashAttention, которая не возвращает веса через hook).
+- Принудительное переключение на `bfloat16` (float16 может давать NaN в eager attention).
+- Если `br.attention = None` — значит данные для этого примера не собраны; `AttentionScore` для него вернёт `None` в `evaluate.py`.
+
+---
+
+## 6.5 Оценщики неопределённости (`src/ue_estimators.py`)
+
+Модуль инкапсулирует все UE-оценщики и предоставляет единый API для `main()`.
+
+### Поддерживаемые оценщики
+
+| Ключ / алиас | Нормализованное имя | Класс | Требования |
+|---|---|---|---|
+| `perplexity`, `ppl` | `perplexity` | `Perplexity` | — |
+| `maxprob`, `max_probability` | `maxprob` | `MaximumSequenceProbability` | — |
+| `p_true`, `ptrue` | `p_true` | `PTrue` | whitebox-модель остаётся в памяти |
+| `attention_score`, `attn` | `attention_score` | `AttentionScore` | `.attn.npz` из `generate.py` |
+
+### Ключевые функции
+
+```python
+def compute_uncertainty(ctx, ue_name, *, whitebox_model=None, attention_layer=None) -> str:
+    """
+    Вычисляет UE и записывает ctx.uncertainty + ctx.uncertainty_name.
+    Возвращает человекочитаемое имя оценщика (для столбца "Estimator").
+    """
+
+def ue_requires_whitebox(ue_name: str) -> bool:
+    """Труе для оценщиков, которым нужна whitebox-модель (т.е. p_true)."""
+
+def ece_metric_for_ue(ue_name: str) -> str:
+    """Возвращает имя ECE-модуля для выбранного UE. Импортируется в main() для фильтрации ннеподходящих ECE."""
+    # p_true     -> "ece_p_true"
+    # attn       -> "ece_attention_score"
+    # все остальные -> "ece_perplexity"
+
+def list_supported_estimators() -> Tuple[str, ...]:
+    """Возвращает кортеж поддерживаемых оценщиков."""
+```
+
+**Как выбирается ECE-модуль:** Для каждого UE-оценщика `ece_metric_for_ue()` возвращает соответствующий модуль-имя, а `main()` фильтрует остальные ECE-модули из ячейки (чтобы не считать несущественные ECE).
 
 ---
 
@@ -434,15 +495,14 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 **Столбцы:** `ECE`
 
-**CLI-флаги:** `--attention-score` / `--no-attention-score`, `--collect-attention`
-
 **Что делает:**
 - Проверяет, что в `ctx.stats` есть ключи `greedy_tokens` и `forwardpass_attention_weights`.
 - Вычисляет `AttentionScore(layer=0)(stats)`.
 - Подаёт результат в `ECE(normalize=True)`.
 - Если `AttentionScore` недоступен (не установлен) или данные отсутствуют — возвращает `None`.
 
-**Требует** флага `--collect-attention` при запуске для сбора attention-карт.
+**Данные:** automatically available при наличии файла `.attn.npz` рядом с `--generations`
+(создаётся `generate.py` автоматически при каждом запуске).
 
 ---
 
@@ -462,45 +522,119 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 ---
 
-## 9. CLI и точка входа `main()` (`run_and_evaluate.py`)
+## 9. CLI и точки входа: `generate.py` и `evaluate.py`
 
-### Аргументы командной строки
+Пайплайн разделён на два скрипта. Устаревший монолитный скрипт `run_and_evaluate.py` также
+сохранён — он используется в `scripts/run_eval.sh`.
+
+---
+
+### 9.1 `generate.py` — генерация
+
+#### Аргументы командной строки
 
 | Аргумент | По умолчанию | Описание |
 |---|---|---|
 | `--dataset` | обязательный | Имя конфига датасета (`gsm8k`, `math500`) |
 | `--model-config` | `qwen2_5_math_1_5b` | Имя конфига модели |
 | `--prompt-config` | `qwen_math` | Имя конфига промпта |
-| `--runtime-config` | `default` | Имя конфига рантайма |
 | `--model` | из конфига | Переопределение имени/пути модели |
 | `--dtype` | из конфига | Переопределение dtype |
-| `--limit` | из конфига | Ограничение кол-ва примеров |
+| `--limit` | из конфига | Ограничение числа примеров |
 | `--max-tokens` | из конфига | Максимум новых токенов |
-| `--do-sample` | из конфига | Использовать сэмплирование |
+| `--do-sample` | из конфига | Включить стохастический сэмплинг |
 | `--temperature` | из конфига | Температура сэмплирования |
 | `--top-p` | из конфига | Top-p (nucleus sampling) |
-| `--seed` | `42` | Seed для воспроизводимости |
+| `--batch-size` | `64` | Стартовый размер батча (при CUDA — авто-настройка по VRAM) |
+| `--log-level` | `INFO` | Уровень логирования для консоли |
+| `--output` | обязательный | Путь к выходному JSON (карты внимания — в `.attn.npz` рядом) |
+
+#### Логирование
+
+При запуске настраивается два хендлера:
+- **Консоль (stderr)**: уровень `--log-level` (по умолчанию `INFO`).
+- **Файл**: тот же каталог, что и `--output`, расширение `.log`, уровень `DEBUG`.
+
+#### Авто-определение размера батча (VRAM)
+
+При наличии CUDA скрипт автоматически рассчитывает оптимальный `batch_size`:
+
+```
+PROBE_BATCH_SIZE = 16   # размер пробного батча
+TARGET_FILL      = 0.85  # целевая загрузка VRAM
+OOM_STEP         = 5     # % уменьшения батча при OOM
+```
+
+1. Записывает `baseline_per_gpu[i] = torch.cuda.memory_allocated(i)` после загрузки модели.
+2. Запускает `generate_batch()` на `min(PROBE_BATCH_SIZE, n_total)` примерах.
+3. Фиксирует `peak_per_gpu[i] = torch.cuda.max_memory_allocated(i)`.
+4. `delta[i] = peak - baseline` per GPU.
+5. `max_bs[i] = (total_vram[i] * TARGET_FILL - baseline[i]) / delta[i] * probe_size`.
+6. `batch_size = min(max_bs[i])` — ограничивающий GPU.
+7. При OOM в основном цикле: `batch_size -= batch_size * OOM_STEP // 100`, `empty_cache()`,
+   повторяет **тот же** батч (примеры не пропускаются).
+
+#### Алгоритм `main()`
+
+```
+1. Настройка логирования (консоль INFO, файл DEBUG в <output_dir>/<name>.log)
+2. Фиксация сида (SEED=42): Python / NumPy / Torch / CUDA
+3. Загрузка конфигов: dataset, model, prompt, runtime
+4. Загрузка датасета с HuggingFace, формирование промптов
+5. Загрузка модели и токенизатора:
+   - attn_implementation="eager"  (нужна для hook-based attention)
+   - config.sliding_window=None   (отключает скользящее окно Qwen2)
+   - torch_dtype → bfloat16       (float16 нестабилен с eager attention)
+   - BitsAndBytesConfig для 4bit/8bit — если задана квантизация в конфиге
+   - device_map="auto"            (авто-распределение по GPU)
+6. Аудит VRAM per GPU после загрузки
+7. Пробный батч → авто-расчёт оптимального batch_size
+8. Сохранение результатов пробного батча
+9. Основной цикл генерации батчами:
+   a. generate_batch() → List[BatchResult] (text, log_probs, token_ids, attention)
+   b. На OOM: batch_size -= 5% * batch_size, retry того же батча (примеры НЕ теряются)
+   c. extract_boxed_content() → финальный ответ из \boxed{}
+10. Оперативная проверка exact-match accuracy (INFO-лог)
+11. Сохранение в JSON + .attn.npz
+```
+
+#### Формат выходных файлов
+
+- **`<output>.json`** — preds, golds, raw_texts, log_likelihoods, all_prompts, all_greedy_tokens.
+- **`<output>.attn.npz`** — attention-карты (sparse: только для примеров с `attention != None`),
+  ключи: строковые индексы, плюс `_index` (валидные индексы) и `_total` (всего примеров).
+- **`<output>.log`** — полный DEBUG-лог генерации.
+
+---
+
+### 9.2 `evaluate.py` — оценка
+
+#### Аргументы командной строки
+
+| Аргумент | По умолчанию | Описание |
+|---|---|---|
+| `--generations` | обязательный | JSON-файл с генерациями (выход `generate.py`) |
+| `--model` | `None` | HF-имя или путь к модели (нужно только для P_true) |
+| `--model-config` | `None` | Конфиг модели из `configs/model/` (нужно только для P_true) |
 | `--quality-metric` | `accuracy` | `accuracy` или `bertscore` |
-| `--bertscore-lang` | `en` | Язык для BERTScore |
-| `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore |
-| `--ue-estimators` | `perplexity` | UE-оценщики (через запятую), например `perplexity,maxprob,p_true` |
-| `--batch-size` | `32` | Размер батча |
+| `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore для AUROC |
 | `--p-true-batch-size` | `8` | Размер микробатча для расчёта `P(True)` (уменьшайте при OOM на 7B+) |
-| `--format` | `markdown` | Формат вывода |
+| `--format` | `markdown` | Формат таблицы: `markdown` или `latex` |
 | `--digits` | `4` | Число десятичных знаков |
-| `--output` | `None` | Файл для записи таблицы |
+| `--output` | `None` | Файл для записи таблицы (иначе stdout) |
 
-**Флаги метрик** (регистрируются автоматически каждым модулем через `add_cli_args()`):
+#### Оценщики неопределённости
 
-| Флаг | Описание |
+`evaluate.py` всегда запускает все доступные оценщики:
+
+| Оценщик | Условие |
 |---|---|
-| `--collect-attention` | Собирать attention-карты (нужно для ECE на AttentionScore) |
-| `--attention-score` / `--no-attention-score` | Включить/выключить ECE на AttentionScore |
-| `--prr` / `--no-prr` | Включить/выключить PRR |
-| `--auroc` / `--no-auroc` | Включить/выключить AUROC |
-| `--ece` / `--no-ece` | Включить/выключить ECE |
+| `perplexity` | всегда |
+| `maxprob` | всегда |
+| `attention_score` | если `.attn.npz` существует рядом с `--generations` |
+| `p_true` | только если задан `--model` или `--model-config` |
 
-**Примечание по памяти для `P(True)`:**
+#**Примечание по памяти для `P(True)`:**
 - `--batch-size` влияет на этап генерации.
 - `--p-true-batch-size` влияет только на этап расчёта `P(True)` в `compute_uncertainty()`;
   уменьшайте до `4`/`2`, если возникает CUDA OOM.
@@ -749,13 +883,13 @@ ECE = 0.20×0.07 + 0.15×0.03 + 0.25×0.02 + 0.20×0.02 + 0.20×0.04
 
 В этом примере ECE = 0.036 — отличная калибровка.
 
-**Два варианта ECE в проекте:**
+**Три варианта ECE в проекте:**
 
 | ECE-вариант | Оценщик UE | Модуль | Когда доступен |
 |---|---|---|---|
-| ECE-Perplexity | Perplexity | `src/metrics/ece_perplexity.py` | Всегда |
-| ECE-PTrue | PTrue | `src/metrics/ece_p_true.py` | При `--ue-estimators` с `p_true` и доступной whitebox-модели |
-| ECE (AttentionScore) | AttentionScore | `src/metrics/ece_attention.py` | При `--collect-attention` |
+| ECE (Perplexity/MaxProb) | Perplexity, MaxProb | `src/metrics/ece_perplexity.py` | Всегда |
+| ECE (PTrue) | PTrue | `src/metrics/ece_p_true.py` | При `--ue-estimators p_true` |
+| ECE (AttentionScore) | AttentionScore | `src/metrics/ece_attention.py` | При наличии `.attn.npz` рядом с `--generations` |
 
 ---
 
@@ -820,26 +954,35 @@ class SemanticEntropyMetric(MetricModule):
 
 ## 12. Полный пример запуска и разбор выходных данных
 
-### Минимальный запуск (только Perplexity):
+### Минимальный запуск (только Perplexity + MaxProb + AttentionScore):
 
 ```bash
-python run_and_evaluate.py \
+# Шаг 1: генерация
+python generate.py \
   --dataset gsm8k \
   --model-config qwen2_5_math_1_5b \
   --limit 100 \
-  --batch-size 16
+  --output results/gsm8k_1_5b.json
+
+# Шаг 2: оценка
+python evaluate.py \
+  --generations results/gsm8k_1_5b.json \
+  --output results/gsm8k_1_5b_metrics.md
 ```
 
-### Запуск с AttentionScore:
+### Запуск с P_true (требует загрузки модели в evaluate.py):
 
 ```bash
-python run_and_evaluate.py \
+CUDA_VISIBLE_DEVICES=0,1 python generate.py \
   --dataset gsm8k \
   --model-config qwen2_5_math_1_5b \
-  --limit 200 \
-  --batch-size 8 \
-  --collect-attention \
-  --output results.txt
+  --output results/gsm8k_1_5b.json
+
+python evaluate.py \
+  --generations results/gsm8k_1_5b.json \
+  --quality-metric bertscore \
+  --model-config qwen2_5_math_1_5b \
+  --output results/gsm8k_1_5b_metrics.md
 ```
 
 ### Запуск с PTrue (с защитой от OOM):
@@ -853,30 +996,50 @@ python run_and_evaluate.py \
   --limit 100
 ```
 
-### Запуск без PRR и AUROC:
+### Запуск с PTrue (с защитой от OOM):
 
 ```bash
 python run_and_evaluate.py \
-  --dataset math500 \
-  --no-prr \
-  --no-auroc
+  --dataset gsm8k \
+  --model-config qwen2_5_math_7b \
+  --ue-estimators perplexity,maxprob,p_true \
+  --p-true-batch-size 4 \
+  --limit 100
 ```
 
-### Пример выходной таблицы:
+### Batch-запуск всех моделей и датасетов:
+
+```bash
+bash scripts/run_all.sh
+bash scripts/run_all.sh --limit 100           # лимит примеров
+bash scripts/run_all.sh --skip-existing       # пропустить готовые JSON
+```
+
+### Пример выходной таблицы (один оценщик — столбец Estimator не выводится):
 
 ```
-| Model                            | Dataset | Quality  | N   | Estimator   | Accuracy | MeanQuality | AUROC  | ECE   | PRR    | PRR_norm |
-| -------------------------------- | ------- | -------- | --- | ----------- | -------- | ----------- | ------ | ----- | ------ | -------- |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | accuracy | 200 | Perplexity | 0.7300   | 0.7300      | 0.8410 | 0.092 | 0.8120 | 0.6230   |
+| Model                            | Dataset | Quality  | N   | Accuracy | MeanQuality | AUROC  | ECE    | PRR    | PRR_norm |
+| -------------------------------- | ------- | -------- | --- | -------- | ----------- | ------ | ------ | ------ | -------- |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | accuracy | 200 | 0.7300   | 0.7300      | 0.8410 | 0.0920 | 0.8120 | 0.6230   |
 ```
 
-### Интерпретация результата:
+### Пример выходной таблицы (несколько UE-оценщиков — добавляется столбец Estimator):
+
+```
+| Model                            | Dataset | Quality  | N   | Estimator  | Accuracy | MeanQuality | AUROC  | ECE    | PRR    | PRR_norm |
+| -------------------------------- | ------- | -------- | --- | ---------- | -------- | ----------- | ------ | ------ | ------ | -------- |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | bertscore | 200 | Perplexity | 0.7300   | 0.8120      | 0.8410 | 0.0920 | 0.8120 | 0.6230   |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | bertscore | 200 | MaximumSequenceProbability | 0.7300 | 0.8120 | 0.8350 | 0.0850 | 0.7980 | 0.5870 |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | bertscore | 200 | PTrue      | 0.7300   | 0.8120      | 0.8550 | 0.0770 | 0.8310 | 0.6510   |
+```
+
+### Интерпретация результатов:
 
 - **Accuracy = 0.73** — модель правильно ответила на 73% задач GSM8K.
+- **MeanQuality = 0.8120** — средний BERTScore (0.81 — высокое семантическое сходство).
 - **PRR_norm = 0.623** — оценщик Perplexity значительно лучше случайного в задаче отклонения неправильных ответов (62.3% от oracle).
 - **AUROC = 0.841** — хорошее разделение правильных/неправильных по уверенности.
 - **ECE = 0.092** — умеренная калибровка; уверенность (Perplexity) немного систематически отклоняется от реальной точности.
-- **ECE = 0.145** — калибровка по attention хуже, чем по perplexity.
 
 ### Сравнительная таблица: что хорошо, что плохо
 
