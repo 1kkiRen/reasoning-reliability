@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from tqdm import tqdm
 
 import src.polygraph_setup
 
@@ -16,6 +17,7 @@ from lm_polygraph.utils.model import WhiteboxModel
 
 try:
     from typing import TYPE_CHECKING
+
     if TYPE_CHECKING:
         from src.metrics.base import MetricContext
 except Exception:
@@ -62,6 +64,43 @@ def ece_metric_for_ue(ue_name: str) -> str:
     return "ece_perplexity"
 
 
+def _compute_p_true_batched(
+    input_texts: List[str],
+    greedy_texts: List[str],
+    whitebox_model: WhiteboxModel,
+    batch_size: int,
+) -> np.ndarray:
+    if batch_size <= 0:
+        raise ValueError(f"Некорректный --p-true-batch-size: {batch_size}. Должен быть > 0.")
+    if len(input_texts) != len(greedy_texts):
+        raise ValueError(
+            "PTrue требует одинаковое число input_texts и greedy_texts: "
+            f"{len(input_texts)} vs {len(greedy_texts)}."
+        )
+
+    calc = PromptCalculator()
+    parts: List[np.ndarray] = []
+    total = len(input_texts)
+
+    # Прогресс-бар для этапа P(True): показывает ход обработки по примерам.
+    with tqdm(total=total, desc="P(True)", unit="sample") as pbar:
+        for start in range(0, total, batch_size):
+            end = min(start + batch_size, total)
+            batch_inputs = input_texts[start:end]
+            batch_greedy = greedy_texts[start:end]
+            batch_stats = {
+                "input_texts": batch_inputs,
+                "greedy_texts": batch_greedy,
+            }
+            part = calc(batch_stats, batch_inputs, whitebox_model)["p_true"]
+            parts.append(np.asarray(part))
+            pbar.update(end - start)
+
+    if not parts:
+        return np.array([], dtype=np.float32)
+    return np.concatenate(parts, axis=0)
+
+
 def compute_uncertainty(
     ctx: "MetricContext",
     ue_name: str,
@@ -93,11 +132,19 @@ def compute_uncertainty(
         if ctx.input_texts is None:
             raise ValueError("PTrue требует input_texts в контексте.")
 
-        # PromptCalculator использует input_texts и greedy_texts.
+        # PromptCalculator в lm-polygraph не делает микробатчинг внутри.
+        # На больших датасетах это может вызвать OOM на 7B+ моделях, поэтому чанкуем явно.
         ctx.stats["input_texts"] = ctx.input_texts
+        if "greedy_texts" not in ctx.stats:
+            raise ValueError("PTrue требует greedy_texts в статистике контекста.")
         if "p_true" not in ctx.stats:
-            calc = PromptCalculator()
-            ctx.stats.update(calc(ctx.stats, ctx.input_texts, whitebox_model))
+            p_true_bs = int(getattr(ctx.args, "p_true_batch_size", 8) or 8)
+            ctx.stats["p_true"] = _compute_p_true_batched(
+                input_texts=ctx.input_texts,
+                greedy_texts=ctx.stats["greedy_texts"],
+                whitebox_model=whitebox_model,
+                batch_size=p_true_bs,
+            )
 
         est = PTrue()
         ctx.uncertainty = est(ctx.stats)

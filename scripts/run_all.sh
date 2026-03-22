@@ -6,6 +6,7 @@
 #   bash scripts/run_all.sh --limit 100          # ограничить число примеров
 #   bash scripts/run_all.sh --results-dir /data/results
 #   bash scripts/run_all.sh --skip-existing       # пропустить уже готовые JSON
+#   bash scripts/run_all.sh --p-true-batch-size 4 # микробатч для P_true в evaluate.py
 #
 # Результаты сохраняются в:
 #   <results_dir>/<model>/<dataset>/generations.json
@@ -41,6 +42,7 @@ DATASETS=(
 
 RESULTS_DIR="results"
 LIMIT_ARGS=""
+P_TRUE_BATCH_ARGS=""
 SKIP_EXISTING=0
 
 # ── разбор аргументов ────────────────────────────────────────────────────────
@@ -58,9 +60,13 @@ while [[ $# -gt 0 ]]; do
             SKIP_EXISTING=1
             shift
             ;;
+        --p-true-batch-size)
+            P_TRUE_BATCH_ARGS="--p-true-batch-size $2"
+            shift 2
+            ;;
         *)
             echo "Неизвестный аргумент: $1" >&2
-            echo "Использование: $0 [--limit N] [--results-dir DIR] [--skip-existing]" >&2
+            echo "Использование: $0 [--limit N] [--results-dir DIR] [--skip-existing] [--p-true-batch-size N]" >&2
             exit 1
             ;;
     esac
@@ -85,6 +91,7 @@ SKIPPED=0
 log "Начало: ${#MODELS[@]} моделей * ${#DATASETS[@]} датасетов = ${TOTAL} комбинаций"
 log "Результаты: ${RESULTS_DIR}/"
 [[ -n "$LIMIT_ARGS" ]] && log "Лимит примеров: ${LIMIT_ARGS}"
+[[ -n "$P_TRUE_BATCH_ARGS" ]] && log "Параметр P_true: ${P_TRUE_BATCH_ARGS}"
 echo
 
 for MODEL in "${MODELS[@]}"; do
@@ -131,6 +138,7 @@ for MODEL in "${MODELS[@]}"; do
                 --generations "${GEN_FILE}" \
                 --model-config "${MODEL}" \
                 --output "${METRICS_FILE}" \
+                ${P_TRUE_BATCH_ARGS} \
                 2>&1 | tee "${LOG_EVAL}"; then
             log "  Оценка завершена за $(elapsed_fmt $(( SECONDS - EVAL_START )))"
             log "  Таблица метрик: ${METRICS_FILE}"
