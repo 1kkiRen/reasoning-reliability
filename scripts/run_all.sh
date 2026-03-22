@@ -28,14 +28,14 @@ MODELS=(
     qwen2_5_7b_instruct
 
     # Mistral Math
-    mathstral_7b_v0_1
+    # mathstral_7b_v0_1
 
     # Llemma
     llemma_7b
 )
 
 DATASETS=(
-    gsm8k
+    # gsm8k
     math500
 )
 
