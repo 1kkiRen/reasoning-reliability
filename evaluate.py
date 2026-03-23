@@ -22,11 +22,11 @@
         --generations results/gsm8k_7b.json \\
         --model Qwen/Qwen2.5-Math-7B-Instruct \\
         --model-config qwen2_5_math_7b \\
-        --p-true-batch-size 4 \\
+        --p-true-batch-size 1 \\
         --output results/gsm8k_7b_metrics.md
 
-Если при расчёте P_true на больших моделях возникает CUDA OOM,
-уменьшите `--p-true-batch-size` (например, до 4 или 2).
+По умолчанию используется `--p-true-batch-size=1` (минимальный риск OOM).
+Увеличивайте значение только при достаточном запасе VRAM.
 """
 
 from __future__ import annotations
@@ -56,6 +56,7 @@ from src.metrics import MetricContext, get_metrics
 from src.ue_estimators import (
     compute_uncertainty,
     ece_metric_for_ue,
+    normalize_ue_name,
     ue_requires_whitebox,
 )
 
@@ -170,7 +171,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--p-true-batch-size",
         type=int,
-        default=8,
+        default=1,
         help="Размер микробатча для расчёта P(True) через PromptCalculator.",
     )
 
@@ -178,6 +179,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--quality-metric", choices=["accuracy", "bertscore"], default="accuracy",
         help="Метрика качества: accuracy или bertscore.",
+    )
+    p.add_argument(
+        "--quality-source",
+        choices=["preds", "raw_texts"],
+        default="preds",
+        help=(
+            "Источник текстов для quality-метрики: "
+            "'preds' (извлечённый финальный ответ) или 'raw_texts' (полная генерация)."
+        ),
     )
     p.add_argument("--auroc-threshold", type=float, default=0.5,
                    help="Порог бинаризации BERTScore для AUROC.")
@@ -201,6 +211,7 @@ def main() -> None:
     gen_data = load_generations(args.generations)
 
     preds: List[str]                       = gen_data["preds"]
+    raw_texts: List[str]                   = gen_data.get("raw_texts", preds)
     golds: List[str]                       = gen_data["golds"]
     log_likelihoods: List[List[float]]     = gen_data["log_likelihoods"]
     all_prompts: List[str]                 = gen_data["all_prompts"]
@@ -293,11 +304,18 @@ def main() -> None:
         extra_stats["forwardpass_attention_weights"] = all_attention
 
     # -- базовый контекст --
+    quality_raw_texts: Optional[List[str]]
+    if args.quality_source == "raw_texts":
+        quality_raw_texts = raw_texts
+    else:
+        quality_raw_texts = None
+
     base_ctx = MetricContext(
         preds=preds,
         golds=golds,
         log_likelihoods=log_likelihoods,
         input_texts=all_prompts,
+        raw_texts=quality_raw_texts,
         quality_metric_name=args.quality_metric,
         auroc_threshold=args.auroc_threshold,
         extra_stats=extra_stats if extra_stats else None,
@@ -332,6 +350,9 @@ def main() -> None:
         ctx.uncertainty_name = None
 
         try:
+            if normalize_ue_name(ue_name) == "p_true":
+                # P(True) should evaluate the full generated answer, not extracted final span.
+                ctx.stats["greedy_texts"] = raw_texts
             t_ue = time.perf_counter()
             estimator_label = compute_uncertainty(
                 ctx,

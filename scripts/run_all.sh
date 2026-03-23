@@ -6,7 +6,7 @@
 #   bash scripts/run_all.sh --limit 100          # ограничить число примеров
 #   bash scripts/run_all.sh --results-dir /data/results
 #   bash scripts/run_all.sh --skip-existing       # пропустить уже готовые JSON
-#   bash scripts/run_all.sh --p-true-batch-size 4 # микробатч для P_true в evaluate.py
+#   bash scripts/run_all.sh --p-true-batch-size 1 # микробатч для P_true в evaluate.py
 #
 # Результаты сохраняются в:
 #   <results_dir>/<model>/<dataset>/generations.json

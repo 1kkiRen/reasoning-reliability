@@ -47,8 +47,9 @@ class QualityMetric(MetricModule):
             return {"Accuracy": None, "MeanQuality": None}
 
         # создание словаря статистики lm-polygraph
+        greedy_texts = ctx.raw_texts if ctx.raw_texts is not None else ctx.preds
         ctx.stats = {
-            "greedy_texts": ctx.preds,
+            "greedy_texts": greedy_texts,
             "greedy_log_likelihoods": ctx.log_likelihoods,
         }
         if ctx.extra_stats:

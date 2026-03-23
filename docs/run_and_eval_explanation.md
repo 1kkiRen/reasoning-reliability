@@ -354,7 +354,8 @@ class BatchResult:
 **Столбцы:** `Accuracy`, `MeanQuality`
 
 **Что делает:**
-1. Строит `stats` dict для lm-polygraph из `ctx.preds`, `ctx.log_likelihoods` и `ctx.extra_stats`.
+1. Строит `stats` dict для lm-polygraph из текстов генераций, `ctx.log_likelihoods` и `ctx.extra_stats`.
+   Для `P(True)` в `greedy_texts` передаётся полная генерация (`ctx.raw_texts`), а не извлечённый boxed-ответ.
 2. `AccuracyMetric()` — exact match после `.strip()`.
 3. Если `quality_metric_name == "bertscore"`: `BertScoreMetric()` — семантическое сходство (0..1).
 4. Вычисляет `Perplexity()(stats)` — оценка неопределённости.
@@ -485,7 +486,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore |
 | `--ue-estimators` | `perplexity` | UE-оценщики (через запятую), например `perplexity,maxprob,p_true` |
 | `--batch-size` | `32` | Размер батча |
-| `--p-true-batch-size` | `8` | Размер микробатча для расчёта `P(True)` (уменьшайте при OOM на 7B+) |
+| `--p-true-batch-size` | `1` | Размер микробатча для расчёта `P(True)` (безопасный по памяти дефолт; увеличивайте при запасе VRAM) |
 | `--format` | `markdown` | Формат вывода |
 | `--digits` | `4` | Число десятичных знаков |
 | `--output` | `None` | Файл для записи таблицы |
@@ -503,7 +504,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 **Примечание по памяти для `P(True)`:**
 - `--batch-size` влияет на этап генерации.
 - `--p-true-batch-size` влияет только на этап расчёта `P(True)` в `compute_uncertainty()`;
-  уменьшайте до `4`/`2`, если возникает CUDA OOM.
+  дефолт `1` минимизирует риск OOM, при достаточной памяти можно увеличить.
 
 ### Алгоритм `main()`
 
@@ -519,7 +520,8 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 7. Подготовка промптов из шаблона
 8. Greedy-генерация батчами:
    - generate_batch() -> BatchResult (text, log_probs, attention...)
-   - extract_boxed_content() -> извлечение ответа
+   - extract_boxed_content() -> извлечение ответа для quality-метрик
+   - для `P(True)` используется полный `BatchResult.text` (через `raw_texts`)
 9. Условное освобождение GPU:
    - если `p_true` не нужен: освобождает память сразу после генерации
    - если `p_true` нужен: оставляет модель до завершения UE-метрик
@@ -849,7 +851,7 @@ python run_and_evaluate.py \
   --dataset gsm8k \
   --model-config qwen2_5_math_7b \
   --ue-estimators perplexity,maxprob,p_true \
-  --p-true-batch-size 4 \
+  --p-true-batch-size 1 \
   --limit 100
 ```
 

@@ -7,6 +7,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
+import numpy as np
+
 import src.polygraph_setup
 from lm_polygraph.ue_metrics.pred_rej_area import PredictionRejectionArea
 from lm_polygraph.ue_metrics.ue_metric import get_random_scores, normalize_metric
@@ -42,6 +44,14 @@ class PRRMetric(MetricModule):
         if ctx.args and not getattr(ctx.args, "prr", True):
             return {"PRR": None, "PRR_norm": None}
         if ctx.quality_scores is None or ctx.uncertainty is None:
+            return {"PRR": None, "PRR_norm": None}
+        # PRR is not informative when target quality is constant (all-correct/all-wrong).
+        # In this case lm-polygraph returns a fixed 0.5 regardless of estimator ranking.
+        if len(ctx.quality_scores) < 2 or np.isclose(
+            float(np.min(ctx.quality_scores)),
+            float(np.max(ctx.quality_scores)),
+        ):
+            logger.warning("PRR skipped: quality_scores are constant.")
             return {"PRR": None, "PRR_norm": None}
 
         prr_metric = PredictionRejectionArea()

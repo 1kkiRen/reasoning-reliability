@@ -35,6 +35,7 @@ from src.ue_estimators import (
     compute_uncertainty,
     ece_metric_for_ue,
     list_supported_estimators,
+    normalize_ue_name,
     ue_requires_whitebox,
 )
 
@@ -90,6 +91,15 @@ def parse_args() -> argparse.Namespace:
         help="Quality metric: 'accuracy' or 'bertscore'.",
     )
     p.add_argument(
+        "--quality-source",
+        choices=["preds", "raw_texts"],
+        default="preds",
+        help=(
+            "Source texts for quality metric: "
+            "'preds' (extracted final answers) or 'raw_texts' (full generations)."
+        ),
+    )
+    p.add_argument(
         "--ue-estimators", type=str, default=None,
         help="Comma-separated UE estimators (e.g., 'perplexity,maxprob,p_true').",
     )
@@ -102,7 +112,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--p-true-batch-size",
         type=int,
-        default=8,
+        default=1,
         help="Размер микробатча для расчёта P(True) через PromptCalculator.",
     )
     p.add_argument("--format", choices=["markdown", "latex"], default="markdown")
@@ -243,6 +253,7 @@ def main() -> None:
 
     # -- генерация и сбор --
     preds: List[str] = []
+    raw_texts: List[str] = []
     golds: List[str] = []
     log_likelihoods: List[List[float]] = []
     all_greedy_tokens: List[Optional[List[int]]] = []
@@ -280,6 +291,7 @@ def main() -> None:
         for j, br in enumerate(batch_results):
             pred = extract_boxed_content(br.text) or ""
             preds.append(pred)
+            raw_texts.append(br.text)
             golds.append(all_golds[start + j])
             log_likelihoods.append(br.log_probs)
             all_greedy_tokens.append(br.token_ids)
@@ -341,11 +353,18 @@ def main() -> None:
     # -- запуск метрик --
     t_metrics_start = time.perf_counter()
     print("Computing metrics...", file=sys.stderr)
+    quality_raw_texts: Optional[List[str]]
+    if args.quality_source == "raw_texts":
+        quality_raw_texts = raw_texts
+    else:
+        quality_raw_texts = None
+
     base_ctx = MetricContext(
         preds=preds,
         golds=golds,
         log_likelihoods=log_likelihoods,
         input_texts=all_prompts,
+        raw_texts=quality_raw_texts,
         quality_metric_name=args.quality_metric,
         bert_scorer=bert_scorer,
         auroc_threshold=args.auroc_threshold,
@@ -378,6 +397,9 @@ def main() -> None:
         ctx.uncertainty_name = None
 
         try:
+            if normalize_ue_name(ue_name) == "p_true":
+                # P(True) should evaluate the full generated answer, not extracted final span.
+                ctx.stats["greedy_texts"] = raw_texts
             estimator_label = compute_uncertainty(
                 ctx,
                 ue_name,

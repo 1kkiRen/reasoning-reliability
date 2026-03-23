@@ -138,7 +138,7 @@ def compute_uncertainty(
         if "greedy_texts" not in ctx.stats:
             raise ValueError("PTrue требует greedy_texts в статистике контекста.")
         if "p_true" not in ctx.stats:
-            p_true_bs = int(getattr(ctx.args, "p_true_batch_size", 8) or 8)
+            p_true_bs = int(getattr(ctx.args, "p_true_batch_size", 1) or 1)
             ctx.stats["p_true"] = _compute_p_true_batched(
                 input_texts=ctx.input_texts,
                 greedy_texts=ctx.stats["greedy_texts"],
