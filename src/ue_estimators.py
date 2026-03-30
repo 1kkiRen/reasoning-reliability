@@ -190,7 +190,7 @@ def compute_uncertainty(
                 f"{len(ctx.input_texts)} vs {len(greedy_texts)}."
             )
 
-        p_true_bs = int(getattr(ctx.args, "p_true_batch_size", 8) or 8)
+        p_true_bs = int(getattr(ctx.args, "p_true_batch_size", 1) or 1)
         ctx.stats["p_true"] = _compute_p_true_batched(
             input_texts=ctx.input_texts,
             greedy_texts=list(greedy_texts),

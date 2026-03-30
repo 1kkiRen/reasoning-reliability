@@ -213,7 +213,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--p-true-batch-size",
         type=int,
-        default=8,
+        default=1,
         help="Размер микробатча для расчёта P(True) через PromptCalculator.",
     )
     p.add_argument(

@@ -26,7 +26,7 @@
         --output results/gsm8k_7b_metrics.md
 
 Если при расчёте P_true на больших моделях возникает CUDA OOM,
-уменьшите `--p-true-batch-size` (например, до 4 или 2).
+используйте `--p-true-batch-size 1` (это значение по умолчанию).
 """
 
 from __future__ import annotations
@@ -278,7 +278,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--p-true-batch-size",
         type=int,
-        default=8,
+        default=1,
         help="Размер микробатча для расчёта P(True) через PromptCalculator.",
     )
     p.add_argument(
