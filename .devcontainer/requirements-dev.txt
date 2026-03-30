@@ -13,3 +13,4 @@ ipython
 pytest
 matplotlib
 seaborn
+pyarrow

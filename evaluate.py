@@ -54,8 +54,13 @@ from src.formatting import fmt, render_latex, render_markdown
 from src.generation import resolve_dtype
 from src.metrics import MetricContext, get_metrics
 from src.ue_estimators import (
+    P_TRUE_DEFAULT,
+    P_TRUE_FINAL,
+    P_TRUE_FULL,
     compute_uncertainty,
     ece_metric_for_ue,
+    is_p_true_estimator,
+    normalize_ue_name,
     ue_requires_whitebox,
 )
 
@@ -67,6 +72,109 @@ ALL_ESTIMATORS: List[str] = [
     "p_true",
 ]
 
+
+def _expand_estimators_for_p_true_source(
+    estimators: List[str],
+    p_true_source: str,
+) -> List[str]:
+    expanded: List[str] = []
+    for est in estimators:
+        if normalize_ue_name(est) == P_TRUE_DEFAULT:
+            if p_true_source == "full":
+                expanded.append(P_TRUE_FULL)
+            elif p_true_source == "both":
+                expanded.extend([P_TRUE_FINAL, P_TRUE_FULL])
+            else:
+                expanded.append(P_TRUE_FINAL)
+            continue
+        expanded.append(est)
+    return expanded
+
+
+def _p_true_source_tag(ue_name: str) -> Optional[str]:
+    name = normalize_ue_name(ue_name)
+    if name == P_TRUE_FULL:
+        return "full_solution"
+    if name in {P_TRUE_DEFAULT, P_TRUE_FINAL}:
+        return "final_answer"
+    return None
+
+
+def _default_ue_scores_output(args: argparse.Namespace) -> Path:
+    if args.ue_scores_output:
+        return Path(args.ue_scores_output)
+    return Path(args.generations).with_name("ue_scores.parquet")
+
+
+def _save_ue_scores_parquet(path: Path, rows: List[Dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        print(f"[WARN] UE scores: нет строк для сохранения -> {path}", file=sys.stderr)
+        return
+
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except Exception as exc:
+        print(
+            f"[WARN] UE scores: pyarrow недоступен, parquet не записан ({exc}).",
+            file=sys.stderr,
+        )
+        return
+
+    table = pa.Table.from_pylist(rows)
+    pq.write_table(table, str(path), compression="zstd")
+    print(f"[SAVE] UE scores parquet: {path}", file=sys.stderr)
+
+
+def _append_ue_rows(
+    rows: List[Dict[str, Any]],
+    *,
+    model_name: str,
+    dataset_name: str,
+    estimator_label: str,
+    ue_name: str,
+    scores: Optional[np.ndarray],
+    n_total: int,
+    used_mask: Optional[np.ndarray],
+) -> None:
+    source_tag = _p_true_source_tag(ue_name)
+    vec: Optional[np.ndarray] = None
+    if scores is not None:
+        vec = np.asarray(scores, dtype=np.float64)
+
+    for i in range(n_total):
+        score: Optional[float] = None
+        is_finite = False
+        if vec is not None and i < len(vec):
+            val = float(vec[i])
+            if np.isfinite(val):
+                score = val
+                is_finite = True
+            else:
+                score = val
+
+        used_in_metrics = False
+        if used_mask is not None and i < len(used_mask):
+            used_in_metrics = bool(used_mask[i])
+        elif is_p_true_estimator(ue_name):
+            used_in_metrics = is_finite
+        elif vec is not None:
+            used_in_metrics = i < len(vec)
+
+        rows.append(
+            {
+                "model": model_name,
+                "dataset": dataset_name,
+                "estimator": estimator_label,
+                "ue_name": normalize_ue_name(ue_name),
+                "p_true_source": source_tag,
+                "sample_idx": i,
+                "ue_score": score,
+                "is_finite": is_finite,
+                "used_in_metrics": used_in_metrics,
+            }
+        )
 
 # ── загрузка генераций ───────────────────────────────────────────────────────
 
@@ -173,12 +281,19 @@ def parse_args() -> argparse.Namespace:
         default=8,
         help="Размер микробатча для расчёта P(True) через PromptCalculator.",
     )
+    p.add_argument(
+        "--p-true-source",
+        choices=["final", "full", "both"],
+        default="final",
+        help="Источник текста для P(True): final=только финальный ответ, full=полное решение, both=оба варианта.",
+    )
 
     # -- качество --
     p.add_argument(
         "--quality-metric", choices=["accuracy", "bertscore"], default="accuracy",
         help="Метрика качества: accuracy или bertscore.",
     )
+    p.add_argument("--bertscore-lang", default="en", help="Язык для BERTScore.")
     p.add_argument("--auroc-threshold", type=float, default=0.5,
                    help="Порог бинаризации BERTScore для AUROC.")
 
@@ -188,6 +303,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--digits", type=int, default=4, help="Знаков после запятой.")
     p.add_argument("--output", default=None, metavar="FILE",
                    help="Файл для записи таблицы (иначе выводится в stdout).")
+    p.add_argument(
+        "--ue-scores-output",
+        default=None,
+        metavar="FILE",
+        help="Путь для parquet с покомпонентными UE-оценками (по умолчанию рядом с generations).",
+    )
 
     return p.parse_args()
 
@@ -203,12 +324,19 @@ def main() -> None:
     preds: List[str]                       = gen_data["preds"]
     golds: List[str]                       = gen_data["golds"]
     log_likelihoods: List[List[float]]     = gen_data["log_likelihoods"]
+    raw_texts: Optional[List[str]]         = gen_data.get("raw_texts")
     all_prompts: List[str]                 = gen_data["all_prompts"]
     all_greedy_tokens: List               = gen_data.get("all_greedy_tokens", [None] * len(preds))
     all_attention: List[Optional[np.ndarray]] = gen_data["all_attention"]
 
     model_name: str = gen_data.get("metadata", {}).get("model_name", "unknown")
     dataset_name: str = gen_data.get("metadata", {}).get("dataset", "unknown")
+    if args.p_true_source in {"full", "both"} and raw_texts is None:
+        print(
+            "[WARN] raw_texts отсутствуют в generations.json: "
+            "PTrue(full_solution) будет недоступен.",
+            file=sys.stderr,
+        )
 
     # -- определяем, какие эстиматоры доступны --
     has_attention = any(x is not None for x in all_attention)
@@ -236,6 +364,8 @@ def main() -> None:
                 continue
         estimators.append(est)
 
+    estimators = _expand_estimators_for_p_true_source(estimators, args.p_true_source)
+
     if not estimators:
         print("Нет доступных эстиматоров. Завершение.", file=sys.stderr)
         sys.exit(1)
@@ -248,7 +378,7 @@ def main() -> None:
     whitebox_model: Optional[WhiteboxModel] = None
     raw_model = None
 
-    if "p_true" in estimators:
+    if any(ue_requires_whitebox(x) for x in estimators):
         if args.model_config:
             from src.config_loader import load_model_config
             p_true_model_cfg = load_model_config(args.model_config)
@@ -262,13 +392,17 @@ def main() -> None:
                 "Укажите --model явно.",
                 file=sys.stderr,
             )
-            estimators.remove("p_true")
+            estimators = [e for e in estimators if not ue_requires_whitebox(e)]
         else:
             try:
                 whitebox_model, raw_model = load_whitebox_model(p_true_model_name, p_true_model_cfg)
             except Exception as exc:
                 print(f"[SKIP] p_true: ошибка загрузки модели: {exc}", file=sys.stderr)
-                estimators.remove("p_true")
+                estimators = [e for e in estimators if not ue_requires_whitebox(e)]
+
+    if not estimators:
+        print("Нет доступных эстиматоров после этапа инициализации. Завершение.", file=sys.stderr)
+        sys.exit(1)
 
     # -- заглушка-аргументы для метрик (включаем всё) --
     fake_args = SimpleNamespace(
@@ -292,13 +426,24 @@ def main() -> None:
         ]
         extra_stats["forwardpass_attention_weights"] = all_attention
 
+    bert_scorer = None
+    if args.quality_metric == "bertscore":
+        from lm_polygraph.generation_metrics.bert_score import BertScoreMetric
+
+        t_bert = time.perf_counter()
+        print("[LOAD] Загрузка BERTScore...", file=sys.stderr)
+        bert_scorer = BertScoreMetric(lang=args.bertscore_lang)
+        print(f"[TIMER] BERTScore: {time.perf_counter() - t_bert:.2f}s", file=sys.stderr)
+
     # -- базовый контекст --
     base_ctx = MetricContext(
         preds=preds,
         golds=golds,
         log_likelihoods=log_likelihoods,
         input_texts=all_prompts,
+        raw_texts=raw_texts,
         quality_metric_name=args.quality_metric,
+        bert_scorer=bert_scorer,
         auroc_threshold=args.auroc_threshold,
         extra_stats=extra_stats if extra_stats else None,
         args=fake_args,
@@ -324,12 +469,17 @@ def main() -> None:
     metric_columns: List[str] = []
     row_results_list: List[Dict[str, Optional[float]]] = []
     estimator_labels: List[str] = []
+    n_used_list: List[int] = []
+    ue_score_rows: List[Dict[str, Any]] = []
 
     for ue_name in estimators:
         ctx = copy.copy(base_ctx)
         ctx.stats = dict(base_ctx.stats)
         ctx.uncertainty = None
         ctx.uncertainty_name = None
+        ctx_for_metrics = ctx
+        n_used = len(preds)
+        used_mask_for_export: Optional[np.ndarray] = None
 
         try:
             t_ue = time.perf_counter()
@@ -346,8 +496,65 @@ def main() -> None:
             ctx.uncertainty = None
 
         ctx.estimator_name = estimator_label
+        ue_scores_raw: Optional[np.ndarray] = None
+        if ctx.uncertainty is not None:
+            ue_scores_raw = np.asarray(ctx.uncertainty, dtype=np.float64)
 
         row_results: Dict[str, Optional[float]] = dict(quality_results)
+
+        if is_p_true_estimator(ue_name):
+            if ue_scores_raw is None:
+                n_used = 0
+                used_mask_for_export = np.zeros(len(preds), dtype=bool)
+                print(
+                    f"[WARN] PTrue '{estimator_label}': UE отсутствует, метрики будут N/A.",
+                    file=sys.stderr,
+                )
+            else:
+                paired_n = min(len(ue_scores_raw), len(preds))
+                finite_mask = np.isfinite(ue_scores_raw[:paired_n])
+                used_mask_for_export = np.zeros(len(preds), dtype=bool)
+                used_mask_for_export[:paired_n] = finite_mask
+                n_used = int(finite_mask.sum())
+                dropped = int(paired_n - n_used)
+                if len(ue_scores_raw) != len(preds):
+                    print(
+                        f"[WARN] PTrue '{estimator_label}': длина UE={len(ue_scores_raw)} "
+                        f"не совпадает с N={len(preds)}. Используем первые {paired_n}.",
+                        file=sys.stderr,
+                    )
+                if dropped > 0:
+                    print(
+                        f"[WARN] PTrue '{estimator_label}': найдено {dropped} "
+                        f"невалидных (NaN/Inf) значений UE. Исключаем из метрик.",
+                        file=sys.stderr,
+                    )
+
+                if n_used == 0:
+                    ctx_for_metrics = copy.copy(ctx)
+                    ctx_for_metrics.uncertainty = None
+                elif dropped > 0 or paired_n != len(preds):
+                    ctx_for_metrics = copy.copy(ctx)
+                    ctx_for_metrics.uncertainty = ue_scores_raw[:paired_n][finite_mask]
+                    if ctx.quality_scores is not None:
+                        q = np.asarray(ctx.quality_scores, dtype=np.float64)[:paired_n]
+                        ctx_for_metrics.quality_scores = q[finite_mask]
+                    if ctx.binary_quality is not None:
+                        b = np.asarray(ctx.binary_quality, dtype=np.float64)[:paired_n]
+                        ctx_for_metrics.binary_quality = b[finite_mask]
+        elif ue_scores_raw is not None:
+            used_mask_for_export = np.ones(len(preds), dtype=bool)
+
+        _append_ue_rows(
+            ue_score_rows,
+            model_name=model_name,
+            dataset_name=dataset_name,
+            estimator_label=estimator_label,
+            ue_name=ue_name,
+            scores=ue_scores_raw,
+            n_total=len(preds),
+            used_mask=used_mask_for_export,
+        )
 
         ece_name = ece_metric_for_ue(ue_name)
         metrics_for_ue = [
@@ -357,7 +564,7 @@ def main() -> None:
 
         for metric in metrics_for_ue:
             t_m = time.perf_counter()
-            result = metric.compute(ctx)
+            result = metric.compute(ctx_for_metrics)
             print(
                 f"[TIMER] {metric.__class__.__name__} ({ue_name}): "
                 f"{time.perf_counter() - t_m:.2f}s",
@@ -367,6 +574,7 @@ def main() -> None:
 
         row_results_list.append(row_results)
         estimator_labels.append(estimator_label)
+        n_used_list.append(n_used)
         for key in row_results:
             if key not in metric_columns:
                 metric_columns.append(key)
@@ -384,12 +592,12 @@ def main() -> None:
     headers = ["Model", "Dataset", "QualityMetric", "N", "Estimator"] + metric_columns
 
     rows: List[List[str]] = []
-    for estimator_label, row_results in zip(estimator_labels, row_results_list):
+    for estimator_label, row_results, n_used in zip(estimator_labels, row_results_list, n_used_list):
         row_values = [
             model_name,
             dataset_name,
             args.quality_metric,
-            str(len(preds)),
+            str(n_used),
             estimator_label,
         ]
         row_values += [fmt(row_results.get(col), d) for col in metric_columns]
@@ -399,11 +607,14 @@ def main() -> None:
 
     # -- итоги в stderr --
     print(f"\n  Примеров: {len(preds)}", file=sys.stderr)
-    for estimator_label, row_results in zip(estimator_labels, row_results_list):
-        print(f"  Эстиматор: {estimator_label}", file=sys.stderr)
+    for estimator_label, row_results, n_used in zip(estimator_labels, row_results_list, n_used_list):
+        print(f"  Эстиматор: {estimator_label} (N_used={n_used})", file=sys.stderr)
         for col in metric_columns:
             print(f"    {col}: {fmt(row_results.get(col), 4)}", file=sys.stderr)
     print(file=sys.stderr)
+
+    ue_scores_path = _default_ue_scores_output(args)
+    _save_ue_scores_parquet(ue_scores_path, ue_score_rows)
 
     if args.output:
         Path(args.output).write_text(table + "\n")
