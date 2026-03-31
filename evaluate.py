@@ -290,8 +290,8 @@ def parse_args() -> argparse.Namespace:
 
     # -- качество --
     p.add_argument(
-        "--quality-metric", choices=["accuracy", "bertscore"], default="accuracy",
-        help="Метрика качества: accuracy или bertscore.",
+        "--quality-metric", choices=["accuracy", "bertscore", "f1"], default="accuracy",
+        help="Метрика качества: accuracy, bertscore или f1.",
     )
     p.add_argument("--bertscore-lang", default="en", help="Язык для BERTScore.")
     p.add_argument("--auroc-threshold", type=float, default=0.5,

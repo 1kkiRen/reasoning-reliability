@@ -84,6 +84,7 @@ python run_and_evaluate.py \
 
 - `accuracy` (exact final-answer match)
 - `bertscore` (semantic similarity; can be softer than exact math correctness)
+- `f1` (token-overlap F1 on extracted final answers; includes explicit empty-answer handling)
 
 ## Saved Artifacts
 
