@@ -42,7 +42,7 @@ from src.ue_estimators import (
     ue_requires_whitebox,
 )
 
-QUALITY_METRICS = ["accuracy", "bertscore"]
+QUALITY_METRICS = ["accuracy", "bertscore", "f1"]
 
 
 def _expand_estimators_for_p_true_source(
@@ -198,7 +198,7 @@ def parse_args() -> argparse.Namespace:
     # -- настройки оценки --
     p.add_argument(
         "--quality-metric", choices=QUALITY_METRICS, default="accuracy",
-        help="Quality metric: 'accuracy' or 'bertscore'.",
+        help="Quality metric: 'accuracy', 'bertscore' or 'f1'.",
     )
     p.add_argument(
         "--ue-estimators", type=str, default=None,

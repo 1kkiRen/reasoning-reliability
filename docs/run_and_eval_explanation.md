@@ -25,7 +25,7 @@
 1. Загружает языковую модель (HuggingFace Transformers) и датасет.
 2. Генерирует ответы модели на математические задачи.
 3. Извлекает финальные ответы из `\boxed{}` формата.
-4. Вычисляет **метрики качества** (Accuracy, BERTScore).
+4. Вычисляет **метрики качества** (Accuracy, BERTScore, F1).
 5. Вычисляет **метрики калибровки** неопределённости:
    - **PRR** (Prediction-Rejection Ratio) — область под кривой Prediction-Rejection.
    - **AUROC** — площадь под ROC-кривой для бинарной задачи «правильно/неправильно».
@@ -58,7 +58,7 @@ src/                         ← основной пакет библиотек�
   metrics/                   ← плагинная система метрик (авто-обнаружение)
     __init__.py              ← реестр: discover_metrics(), get_metrics(), get_all_columns()
     base.py                  ← MetricContext (общий контекст) + MetricModule (абстрактный класс)
-    accuracy.py              ← QualityMetric: Accuracy, BERTScore, Perplexity UE  [order=0]
+    accuracy.py              ← QualityMetric: Accuracy, BERTScore/F1, Perplexity UE  [order=0]
     prr.py                   ← PRRMetric: PRR, PRR_norm                           [order=20]
     auroc.py                 ← AUROCMetric: AUROC                                 [order=20]
     ece_perplexity.py        ← ECEPerplexityMetric: ECE (Perplexity/MaxProb)       [order=20]
@@ -157,7 +157,7 @@ class MetricContext:
     golds: List[str]                    # эталонные ответы
     log_likelihoods: List[List[float]]  # log-probs для каждого токена
     input_texts: Optional[List[str]]    # исходные промпты (нужны для PTrue и stats)
-    quality_metric_name: str            # "accuracy" | "bertscore"
+    quality_metric_name: str            # "accuracy" | "bertscore" | "f1"
     bert_scorer: Any                    # BertScoreMetric (или None)
     auroc_threshold: float              # порог бинаризации для BERTScore
     extra_stats: Optional[Dict]         # доп. статистика (attention, tokens)
@@ -418,6 +418,7 @@ def list_supported_estimators() -> Tuple[str, ...]:
 1. Строит `stats` dict для lm-polygraph из `ctx.preds`, `ctx.log_likelihoods` и `ctx.extra_stats`.
 2. `AccuracyMetric()` — exact match после `.strip()`.
 3. Если `quality_metric_name == "bertscore"`: `BertScoreMetric()` — семантическое сходство (0..1).
+4. Если `quality_metric_name == "f1"`: token-overlap F1 по извлечённым финальным ответам (0..1).
 4. Вычисляет `Perplexity()(stats)` — оценка неопределённости.
 5. Бинаризует quality (для AUROC/ECE).
 6. Записывает в `ctx`: `accuracy_scores`, `quality_scores`, `binary_quality`, `uncertainty`, `stats`.
@@ -616,7 +617,7 @@ OOM_STEP         = 5     # % уменьшения батча при OOM
 | `--generations` | обязательный | JSON-файл с генерациями (выход `generate.py`) |
 | `--model` | `None` | HF-имя или путь к модели (нужно только для P_true) |
 | `--model-config` | `None` | Конфиг модели из `configs/model/` (нужно только для P_true) |
-| `--quality-metric` | `accuracy` | `accuracy` или `bertscore` |
+| `--quality-metric` | `accuracy` | `accuracy`, `bertscore` или `f1` |
 | `--bertscore-lang` | `en` | Язык для BERTScore |
 | `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore |
 | `--ue-estimators` | `perplexity` | UE-оценщики (через запятую), например `perplexity,maxprob,p_true` |
