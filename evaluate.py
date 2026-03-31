@@ -447,7 +447,6 @@ def main() -> None:
         quality_metric_name=args.quality_metric,
         bert_scorer=bert_scorer,
         auroc_threshold=args.auroc_threshold,
-        bert_scorer=bert_scorer,
         extra_stats=extra_stats if extra_stats else None,
         args=fake_args,
         model=whitebox_model,
