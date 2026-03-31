@@ -1,0 +1,7 @@
+name: "ru_math500"
+hf_path: "AvitoTech/ru_math500"
+split: "test"
+question_col: "problem"
+answer_col: "answer"
+model:
+  max_tokens: 2048

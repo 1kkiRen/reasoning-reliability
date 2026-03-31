@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+import os
+os.environ.setdefault("HF_HOME", "/workspace/.cache/huggingface")
+
 import argparse
 import gc
 import json
@@ -222,16 +225,20 @@ def main() -> None:
     all_golds: List[str] = []
     for row in ds:
         question = str(row.get(ds_cfg["question_col"], "") or "")
-        all_prompts.append(prompt_template.format(question=question))
+        input = str(row.get(ds_cfg["input_col"], "") or "") if ds_cfg.get("input_col") else ""
+        if prompt_template.find("{input}") >= 0:
+            prompt = prompt_template.format(question=question, input=input)
+        else:
+            prompt = prompt_template.format(question=question)
+        all_prompts.append(prompt)
         all_golds.append(parse_gold_answer(ds_cfg, row))
 
     # -- загрузка модели --    t0 = time.perf_counter()
     logging.info("Загрузка модели %s ...", model_name)
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True, padding_side="left")
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
-    tokenizer.padding_side = "left"
 
     load_kwargs: Dict[str, Any] = dict(
         trust_remote_code=True,

@@ -13,3 +13,4 @@ results/old/
 
 *.log
 *npz
+.cache
