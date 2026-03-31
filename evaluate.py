@@ -114,7 +114,7 @@ def load_whitebox_model(
     print(f"Загрузка модели для P_true: {model_name} ...", file=sys.stderr)
     t0 = time.perf_counter()
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True, padding_side="left")
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
@@ -181,6 +181,8 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--auroc-threshold", type=float, default=0.5,
                    help="Порог бинаризации BERTScore для AUROC.")
+    p.add_argument("--bertscore-lang", default="en",
+                   help="Язык для BERTScore (например, 'en', 'ru').")
 
     # -- вывод --
     p.add_argument("--format", choices=["markdown", "latex"], default="markdown",
@@ -292,6 +294,12 @@ def main() -> None:
         ]
         extra_stats["forwardpass_attention_weights"] = all_attention
 
+    # -- bert_scorer (если нужен) --
+    bert_scorer = None
+    if args.quality_metric == "bertscore":
+        from lm_polygraph.generation_metrics.bert_score import BertScoreMetric
+        bert_scorer = BertScoreMetric(lang=args.bertscore_lang)
+
     # -- базовый контекст --
     base_ctx = MetricContext(
         preds=preds,
@@ -300,6 +308,7 @@ def main() -> None:
         input_texts=all_prompts,
         quality_metric_name=args.quality_metric,
         auroc_threshold=args.auroc_threshold,
+        bert_scorer=bert_scorer,
         extra_stats=extra_stats if extra_stats else None,
         args=fake_args,
         model=whitebox_model,

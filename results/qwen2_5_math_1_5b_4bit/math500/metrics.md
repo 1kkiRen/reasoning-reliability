@@ -1,6 +1,6 @@
 | Model                           | Dataset | QualityMetric | N   | Estimator                  | Accuracy | MeanQuality | AUROC  | ECE    | PRR    | PRR_norm |
 | ------------------------------- | ------- | ------------- | --- | -------------------------- | -------- | ----------- | ------ | ------ | ------ | -------- |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | math500 | accuracy      | 500 | Perplexity                 | 0.1980   | 0.1980      | 0.5011 | 0.3899 | 0.1789 | -0.0581  |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | math500 | accuracy      | 500 | MaximumSequenceProbability | 0.1980   | 0.1980      | 0.6561 | 0.5159 | 0.2743 | 0.2395   |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | math500 | accuracy      | 500 | AttentionScore (layer=0)   | 0.1980   | 0.1980      | 0.6794 | 0.6022 | 0.2884 | 0.2836   |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | math500 | accuracy      | 500 | p_true                     | 0.1980   | 0.1980      | N/A    | N/A    | N/A    | N/A      |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | math500 | bertscore     | 500 | Perplexity                 | 0.1980   | 0.8740      | 0.0562 | 0.4202 | 0.7085 | -1.4810  |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | math500 | bertscore     | 500 | MaximumSequenceProbability | 0.1980   | 0.8740      | 0.6441 | 0.2069 | 0.8967 | 0.2056   |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | math500 | bertscore     | 500 | AttentionScore (layer=0)   | 0.1980   | 0.8740      | 0.9387 | 0.1364 | 0.9418 | 0.6099   |
+| Qwen/Qwen2.5-Math-1.5B-Instruct | math500 | bertscore     | 500 | PTrue                      | 0.1980   | 0.8740      | 0.7286 | 0.3168 | 0.9238 | 0.4486   |
