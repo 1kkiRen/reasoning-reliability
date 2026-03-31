@@ -25,6 +25,11 @@ except Exception:
 
 logger = logging.getLogger(__name__)
 
+P_TRUE_DEFAULT = "p_true"
+P_TRUE_FINAL = "p_true_final"
+P_TRUE_FULL = "p_true_full"
+_P_TRUE_NAMES = {P_TRUE_DEFAULT, P_TRUE_FINAL, P_TRUE_FULL}
+
 
 _ALIASES: Dict[str, str] = {
     "perplexity": "perplexity",
@@ -32,8 +37,16 @@ _ALIASES: Dict[str, str] = {
     "maxprob": "maxprob",
     "max_probability": "maxprob",
     "maximum_sequence_probability": "maxprob",
-    "p_true": "p_true",
-    "ptrue": "p_true",
+    "p_true": P_TRUE_DEFAULT,
+    "ptrue": P_TRUE_DEFAULT,
+    "p_true_final": P_TRUE_FINAL,
+    "ptrue_final": P_TRUE_FINAL,
+    "p_true_final_answer": P_TRUE_FINAL,
+    "ptrue_final_answer": P_TRUE_FINAL,
+    "p_true_full": P_TRUE_FULL,
+    "ptrue_full": P_TRUE_FULL,
+    "p_true_full_solution": P_TRUE_FULL,
+    "ptrue_full_solution": P_TRUE_FULL,
     "attention_score": "attention_score",
     "attn": "attention_score",
 }
@@ -48,8 +61,12 @@ def list_supported_estimators() -> Tuple[str, ...]:
     return tuple(sorted(set(_ALIASES.values())))
 
 
+def is_p_true_estimator(ue_name: str) -> bool:
+    return normalize_ue_name(ue_name) in _P_TRUE_NAMES
+
+
 def ue_requires_whitebox(ue_name: str) -> bool:
-    return normalize_ue_name(ue_name) in {"p_true"}
+    return is_p_true_estimator(ue_name)
 
 
 def ece_metric_for_ue(ue_name: str) -> str:
@@ -57,7 +74,7 @@ def ece_metric_for_ue(ue_name: str) -> str:
     Возвращает имя ECE-модуля, который должен быть активен для выбранного UE.
     """
     name = normalize_ue_name(ue_name)
-    if name == "p_true":
+    if name in _P_TRUE_NAMES:
         return "ece_p_true"
     if name == "attention_score":
         return "ece_attention_score"
@@ -101,6 +118,21 @@ def _compute_p_true_batched(
     return np.concatenate(parts, axis=0)
 
 
+def _validate_p_true_expected_token(whitebox_model: WhiteboxModel) -> None:
+    tokenizer = whitebox_model.tokenizer
+    token_ids = tokenizer(["True"])["input_ids"][0]
+    filtered = [
+        tid
+        for tid in token_ids
+        if tid != tokenizer.eos_token_id and tid != tokenizer.bos_token_id
+    ]
+    if len(filtered) != 1:
+        raise ValueError(
+            "PTrue требует, чтобы строка 'True' токенизировалась в 1 токен "
+            f"(получено {len(filtered)}: {filtered})."
+        )
+
+
 def compute_uncertainty(
     ctx: "MetricContext",
     ue_name: str,
@@ -126,30 +158,50 @@ def compute_uncertainty(
         ctx.uncertainty_name = str(est)
         return str(est)
 
-    if name == "p_true":
+    if name in _P_TRUE_NAMES:
         if whitebox_model is None:
             raise ValueError("PTrue требует whitebox-модель.")
         if ctx.input_texts is None:
             raise ValueError("PTrue требует input_texts в контексте.")
+        _validate_p_true_expected_token(whitebox_model)
 
         # PromptCalculator в lm-polygraph не делает микробатчинг внутри.
         # На больших датасетах это может вызвать OOM на 7B+ моделях, поэтому чанкуем явно.
         ctx.stats["input_texts"] = ctx.input_texts
-        if "greedy_texts" not in ctx.stats:
-            raise ValueError("PTrue требует greedy_texts в статистике контекста.")
-        if "p_true" not in ctx.stats:
-            p_true_bs = int(getattr(ctx.args, "p_true_batch_size", 8) or 8)
-            ctx.stats["p_true"] = _compute_p_true_batched(
-                input_texts=ctx.input_texts,
-                greedy_texts=ctx.stats["greedy_texts"],
-                whitebox_model=whitebox_model,
-                batch_size=p_true_bs,
+        if name == P_TRUE_FULL:
+            greedy_texts = ctx.raw_texts
+            estimator_label = "PTrue(full_solution)"
+            if greedy_texts is None:
+                raise ValueError(
+                    "PTrue(full_solution) требует raw_texts в контексте "
+                    "(полные сгенерированные решения)."
+                )
+        else:
+            greedy_texts = ctx.stats.get("greedy_texts")
+            estimator_label = (
+                "PTrue(final_answer)" if name == P_TRUE_FINAL else "PTrue"
             )
+            if greedy_texts is None:
+                raise ValueError("PTrue требует greedy_texts в статистике контекста.")
+
+        if len(greedy_texts) != len(ctx.input_texts):
+            raise ValueError(
+                "PTrue требует одинаковую длину input_texts и source_texts: "
+                f"{len(ctx.input_texts)} vs {len(greedy_texts)}."
+            )
+
+        p_true_bs = int(getattr(ctx.args, "p_true_batch_size", 1) or 1)
+        ctx.stats["p_true"] = _compute_p_true_batched(
+            input_texts=ctx.input_texts,
+            greedy_texts=list(greedy_texts),
+            whitebox_model=whitebox_model,
+            batch_size=p_true_bs,
+        )
 
         est = PTrue()
         ctx.uncertainty = est(ctx.stats)
         ctx.uncertainty_name = str(est)
-        return str(est)
+        return estimator_label
 
     if name == "attention_score":
         required = {"greedy_tokens", "forwardpass_attention_weights"}

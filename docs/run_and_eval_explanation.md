@@ -617,13 +617,16 @@ OOM_STEP         = 5     # % уменьшения батча при OOM
 | `--model` | `None` | HF-имя или путь к модели (нужно только для P_true) |
 | `--model-config` | `None` | Конфиг модели из `configs/model/` (нужно только для P_true) |
 | `--quality-metric` | `accuracy` | `accuracy` или `bertscore` |
-| `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore для AUROC |
-| `--p-true-batch-size` | `8` | Размер микробатча для расчёта `P(True)` (уменьшайте при OOM на 7B+) |
-| `--format` | `markdown` | Формат таблицы: `markdown` или `latex` |
+| `--bertscore-lang` | `en` | Язык для BERTScore |
+| `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore |
+| `--ue-estimators` | `perplexity` | UE-оценщики (через запятую), например `perplexity,maxprob,p_true` |
+| `--batch-size` | `32` | Размер батча |
+| `--p-true-batch-size` | `1` | Размер микробатча для расчёта `P(True)` (безопасный default по VRAM) |
+| `--p-true-source` | `final` | Источник для `P(True)`: `final`, `full`, `both` |
+| `--format` | `markdown` | Формат вывода |
 | `--digits` | `4` | Число десятичных знаков |
-| `--output` | `None` | Файл для записи таблицы (иначе stdout) |
-
-#### Оценщики неопределённости
+| `--output` | `None` | Файл для записи таблицы |
+| `--ue-scores-output` | `None` | Путь к parquet с per-sample UE score |
 
 `evaluate.py` всегда запускает все доступные оценщики:
 
@@ -637,7 +640,7 @@ OOM_STEP         = 5     # % уменьшения батча при OOM
 #**Примечание по памяти для `P(True)`:**
 - `--batch-size` влияет на этап генерации.
 - `--p-true-batch-size` влияет только на этап расчёта `P(True)` в `compute_uncertainty()`;
-  уменьшайте до `4`/`2`, если возникает CUDA OOM.
+  значение по умолчанию `1` (при стабильной памяти можно увеличить для скорости).
 
 ### Алгоритм `main()`
 

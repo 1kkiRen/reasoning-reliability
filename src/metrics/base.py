@@ -33,6 +33,7 @@ class MetricContext:
     golds: List[str]
     log_likelihoods: List[List[float]]
     input_texts: Optional[List[str]] = None     # исходные промпты (нужны для некоторых UE)
+    raw_texts: Optional[List[str]] = None       # полные сгенерированные решения (для PTrue full_solution)
     quality_metric_name: str = "accuracy"       # "accuracy" | "bertscore"
     bert_scorer: Any = None
     auroc_threshold: float = 0.5
