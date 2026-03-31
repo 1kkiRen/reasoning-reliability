@@ -1,0 +1,8 @@
+name: "ru_alpaca"
+hf_path: "ai-bond/ru-alpaca-math"
+split: "train"
+question_col: "instruction"
+input_col: "input"
+answer_col: "output"
+model:
+  max_tokens: 2048

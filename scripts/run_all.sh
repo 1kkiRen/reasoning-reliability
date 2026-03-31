@@ -14,30 +14,35 @@
 
 set -euo pipefail
 
+export HF_HOME="/workspace/.cache/huggingface"
+
 # ── конфигурация ────────────────────────────────────────────────────────────
 MODELS=(
     # Qwen Math
-    # qwen2_5_math_1_5b
-    # qwen2_5_math_1_5b_4bit
-    # qwen2_5_math_1_5b_8bit
-    # qwen2_5_math_7b
-    # qwen2_5_math_7b_4bit
-    # qwen2_5_math_7b_8bit
+    qwen2_5_math_1_5b
+    qwen2_5_math_1_5b_4bit
+    qwen2_5_math_1_5b_8bit
+    qwen2_5_math_7b
+    qwen2_5_math_7b_4bit
+    qwen2_5_math_7b_8bit
 
     # Qwen Instruct
-    # qwen2_5_1_5b_instruct
+    qwen2_5_1_5b_instruct
     qwen2_5_7b_instruct
 
     # Mistral Math
-    # mathstral_7b_v0_1
+    mathstral_7b_v0_1
 
     # Llemma
     llemma_7b
 )
 
 DATASETS=(
-    # gsm8k
+    gsm8k
     math500
+    # ru_alpaca
+    ru_gsm8k
+    ru_math500
 )
 
 RESULTS_DIR="results"
@@ -116,9 +121,19 @@ for MODEL in "${MODELS[@]}"; do
             log "  Генерация -> ${GEN_FILE}"
             GEN_START=$SECONDS
 
+            if [[ $DATASET == "ru_alpaca" ]]; then
+                PROMPT_CONFIG="ru_alpaca"
+            elif [[ $DATASET == ru_* ]]; then
+                PROMPT_CONFIG="ru_qwen_math"
+            else
+                PROMPT_CONFIG="qwen_math"  # дефолтный шаблон
+            fi
+
+
             if python generate.py \
                     --dataset "${DATASET}" \
                     --model-config "${MODEL}" \
+                    --prompt-config "${PROMPT_CONFIG}" \
                     --output "${GEN_FILE}" \
                     ${LIMIT_ARGS}; then
                 log "  Генерация завершена за $(elapsed_fmt $(( SECONDS - GEN_START )))"
@@ -134,10 +149,18 @@ for MODEL in "${MODELS[@]}"; do
         log "  Оценка -> ${METRICS_FILE}"
         EVAL_START=$SECONDS
 
+        if [[ $DATASET == ru_* ]]; then
+            BERTSCORE_LANG="ru"
+        else
+            BERTSCORE_LANG="en"
+        fi
+
         if python evaluate.py \
                 --generations "${GEN_FILE}" \
                 --model-config "${MODEL}" \
                 --output "${METRICS_FILE}" \
+                --quality-metric bertscore \
+                --bertscore-lang "${BERTSCORE_LANG}" \
                 ${P_TRUE_BATCH_ARGS} \
                 2>&1 | tee "${LOG_EVAL}"; then
             log "  Оценка завершена за $(elapsed_fmt $(( SECONDS - EVAL_START )))"
