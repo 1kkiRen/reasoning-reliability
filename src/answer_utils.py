@@ -11,13 +11,15 @@ def extract_boxed_content(text: str) -> Optional[str]:
     r"""Извлекает содержимое последнего блока ``\boxed{…}`` из *text*."""
     marker = "\\boxed"
     start = 0
+    last_content: Optional[str] = None
+
     while True:
         idx = text.find(marker, start)
         if idx == -1:
-            return None
+            return last_content
         brace_start = text.find("{", idx + len(marker))
         if brace_start == -1:
-            return None
+            return last_content
         depth = 0
         for pos in range(brace_start, len(text)):
             if text[pos] == "{":
@@ -25,8 +27,11 @@ def extract_boxed_content(text: str) -> Optional[str]:
             elif text[pos] == "}":
                 depth -= 1
                 if depth == 0:
-                    return text[brace_start + 1 : pos].strip()
-        start = idx + len(marker)
+                    last_content = text[brace_start + 1 : pos].strip()
+                    start = pos + 1
+                    break
+        else:
+            return last_content
 
 
 def extract_gsm8k_gold_answer(solution: str) -> str:
