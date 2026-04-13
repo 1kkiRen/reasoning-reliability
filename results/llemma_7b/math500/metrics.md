@@ -1,6 +1,6 @@
 | Model                | Dataset | QualityMetric | N   | Estimator                  | Accuracy | MeanQuality | AUROC  | ECE    | PRR    | PRR_norm |
 | -------------------- | ------- | ------------- | --- | -------------------------- | -------- | ----------- | ------ | ------ | ------ | -------- |
-| EleutherAI/llemma_7b | math500 | bertscore     | 500 | Perplexity                 | 0.0180   | 0.1038      | 0.3736 | 0.7495 | 0.0650 | -0.1690  |
-| EleutherAI/llemma_7b | math500 | bertscore     | 500 | MaximumSequenceProbability | 0.0180   | 0.1038      | 0.3736 | 0.7495 | 0.0650 | -0.1690  |
-| EleutherAI/llemma_7b | math500 | bertscore     | 500 | AttentionScore (layer=0)   | 0.0180   | 0.1038      | 0.6859 | 0.6511 | 0.1462 | 0.1811   |
-| EleutherAI/llemma_7b | math500 | bertscore     | 500 | PTrue                      | 0.0180   | 0.1038      | 0.5502 | 0.5132 | 0.1302 | 0.1121   |
+| EleutherAI/llemma_7b | math500 | f1            | 500 | Perplexity                 | 0.0180   | 0.0430      | 0.4688 | 0.8171 | 0.0340 | -0.0703  |
+| EleutherAI/llemma_7b | math500 | f1            | 500 | MaximumSequenceProbability | 0.0180   | 0.0430      | 0.4688 | 0.8171 | 0.0340 | -0.0703  |
+| EleutherAI/llemma_7b | math500 | f1            | 500 | AttentionScore (layer=0)   | 0.0180   | 0.0430      | 0.6081 | 0.7211 | 0.0439 | 0.0048   |
+| EleutherAI/llemma_7b | math500 | f1            | 500 | PTrue(final_answer)        | 0.0180   | 0.0430      | 0.6062 | 0.5790 | 0.0615 | 0.1379   |

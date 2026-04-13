@@ -159,7 +159,7 @@ for MODEL in "${MODELS[@]}"; do
                 --generations "${GEN_FILE}" \
                 --model-config "${MODEL}" \
                 --output "${METRICS_FILE}" \
-                --quality-metric bertscore \
+                --quality-metric f1 \
                 --bertscore-lang "${BERTSCORE_LANG}" \
                 ${P_TRUE_BATCH_ARGS} \
                 2>&1 | tee "${LOG_EVAL}"; then
