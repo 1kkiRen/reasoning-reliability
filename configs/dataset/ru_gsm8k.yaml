@@ -1,6 +1,6 @@
 name: "ru_gsm8k"
 hf_path: "d0rj/gsm8k-ru"
-hf_config: "main"
+hf_config: "default"
 split: "test"
 question_col: "question"
 answer_col: "answer"
