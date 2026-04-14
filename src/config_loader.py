@@ -67,8 +67,12 @@ def load_dataset_config(name: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     cfg = load_yaml("dataset", name)
     model_overrides = cfg.pop("model", {}) or {}
     # Гарантируем наличие необязательных полей, чтобы не проверять их в вызывающем коде
+    cfg.setdefault("input_col", None)
     cfg.setdefault("solution_col", None)
     cfg.setdefault("hf_config", None)
+    if not cfg.get("gold_col") and cfg.get("answer_col"):
+        cfg["gold_col"] = cfg["answer_col"]
+    cfg.setdefault("gold_parser", "identity")
     return cfg, model_overrides
 
 

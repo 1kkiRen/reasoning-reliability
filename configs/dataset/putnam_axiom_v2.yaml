@@ -1,0 +1,9 @@
+name: "putnam_axiom_v2"
+hf_path: "Putnam-AXIOM/putnam-axiom-dataset-ICML-2025-522"
+split: "full_eval"
+question_col: "original_problem"
+solution_col: "solution"
+gold_col: "solution"
+gold_parser: "boxed"
+model:
+  max_tokens: 4096
