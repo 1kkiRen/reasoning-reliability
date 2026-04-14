@@ -2,7 +2,7 @@
 
 Evaluation pipeline for uncertainty estimation (UE) reliability on math reasoning datasets.
 
-The project runs models on datasets like **GSM8K** and **MATH500**, extracts final answers, computes quality, and evaluates whether UE estimators identify unreliable generations.
+The project runs models on datasets like **GSM8K**, **MATH500**, **OmniMath**, and **Putnam-AXIOM**, extracts final answers, computes quality, and evaluates whether UE estimators identify unreliable generations.
 
 ## What This Repo Does
 
@@ -22,6 +22,35 @@ The project runs models on datasets like **GSM8K** and **MATH500**, extracts fin
 | `scripts/run_eval.sh` | Evaluation orchestration |
 | `results/<model>/<dataset>/...` | Experiment artifacts |
 | `lm-polygraph/` | Local dependency used for selected estimators/metrics |
+
+## Dataset Configs
+
+Dataset definitions live in `configs/dataset/` and declare:
+
+- Hugging Face source: `hf_path`, optional `hf_config`, `split`
+- prompt input columns: `question_col`, optional `input_col`
+- gold-answer extraction: `gold_col`, `gold_parser`
+
+Supported `gold_parser` modes:
+
+- `identity` — use the configured gold column as-is
+- `gsm8k_hash` — extract the final answer after `####`
+- `boxed` — extract the final `\boxed{...}` span from the configured gold column
+
+Current dataset configs include:
+
+- `gsm8k`, `ru_gsm8k`
+- `math500`, `ru_math500`
+- `ru_alpaca`
+- `omnimath`
+- `putnam_axiom_v1`
+- `putnam_axiom_v2`
+
+For `Putnam-AXIOM`, both configs use the `full_eval` split:
+
+- `putnam_axiom_v1` uses `problem`
+- `putnam_axiom_v2` uses `original_problem`
+- both parse the gold answer from `solution` via `gold_parser: boxed`
 
 ## Quick Start (.devcontainer)
 

@@ -66,7 +66,7 @@ src/                         ← основной пакет библиотек�
     ece_attention.py         ← ECEAttentionMetric: ECE (AttentionScore)            [order=20]
 
 configs/                     ← YAML-конфигурации
-  dataset/                   ← gsm8k.yaml, math500.yaml
+  dataset/                   ← gsm8k.yaml, math500.yaml, omnimath.yaml, putnam_axiom_v1.yaml, ...
   model/                     ← qwen2_5_math_1_5b.yaml, qwen2_5_math_7b.yaml, ...
   prompt/                    ← qwen_math.yaml
   runtime/                   ← default.yaml
@@ -119,7 +119,7 @@ lm-polygraph/                ← vendored lm-polygraph (submodule)
 
 ```
 configs/
-├── dataset/      # gsm8k.yaml, math500.yaml — путь HF, колонки, лимиты
+├── dataset/      # YAML-конфиги датасетов: HF path, split, колонки вопроса и правила извлечения gold
 ├── model/        # qwen2_5_math_1_5b.yaml — имя модели, dtype, параметры сэмплирования
 ├── prompt/       # qwen_math.yaml — шаблон промпта с {question}
 ├── runtime/      # default.yaml — seed, output_dir, limit
@@ -270,7 +270,24 @@ if _src not in sys.path:
 
 ### `parse_gold_answer(ds_cfg, row) -> str`
 
-Универсальная функция. Если в конфиге dataset есть `solution_col` (как у MATH-500), возвращает содержимое `answer_col` напрямую. Иначе использует GSM8K-парсер.
+Универсальная функция, управляемая полями конфига датасета:
+
+- `gold_col` — из какой колонки брать эталонный ответ
+- `gold_parser` — как его извлекать
+
+Поддерживаемые режимы:
+
+1. `identity`
+   Возвращает содержимое `gold_col` как есть, после `.strip()`.
+   Используется, например, для `math500` и `omnimath`.
+2. `gsm8k_hash`
+   Извлекает ответ после разделителя `####`.
+   Используется для `gsm8k` и `ru_gsm8k`.
+3. `boxed`
+   Извлекает последний `\boxed{...}` из `gold_col`.
+   Используется для `putnam_axiom_v1` и `putnam_axiom_v2`, где gold берётся из `solution`.
+
+Если `gold_parser: boxed`, но в тексте нет `\boxed{...}`, функция выбрасывает `ValueError`. Для gold-ответов это намеренно: конфиг или данные должны быть исправлены, а не молча оцениваться по пустой строке.
 
 ---
 
@@ -536,7 +553,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 | Аргумент | По умолчанию | Описание |
 |---|---|---|
-| `--dataset` | обязательный | Имя конфига датасета (`gsm8k`, `math500`) |
+| `--dataset` | обязательный | Имя конфига датасета (`gsm8k`, `math500`, `omnimath`, `putnam_axiom_v1`, `putnam_axiom_v2`, ...) |
 | `--model-config` | `qwen2_5_math_1_5b` | Имя конфига модели |
 | `--prompt-config` | `qwen_math` | Имя конфига промпта |
 | `--model` | из конфига | Переопределение имени/пути модели |
