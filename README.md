@@ -1,68 +1,63 @@
-﻿# Reasoning Reliability for Math LLMs
+# Reasoning Reliability for Math LLMs
 
-Evaluation pipeline for uncertainty estimation (UE) reliability on math reasoning datasets.
+Пайплайн для оценки надёжности uncertainty estimation (UE) на математических датасетах.
 
-The project runs models on datasets like **GSM8K**, **MATH500**, **OmniMath**, and **Putnam-AXIOM**, extracts final answers, computes quality, and evaluates whether UE estimators identify unreliable generations.
+Проект запускает модели на GSM8K, MATH500, OmniMath, Putnam-AXIOM и русскоязычных вариантах, извлекает финальные ответы, считает качество и проверяет, насколько UE-оценщики помогают находить ненадёжные генерации.
 
-## What This Repo Does
+## Что Делает Репозиторий
 
-| Stage | Script | Output |
+| Этап | Скрипт | Выход |
 |---|---|---|
-| Generation only | `generate.py` | `generations.json` (+ optional `.attn.npz`) |
-| Evaluation only | `evaluate.py` | metrics table + `ue_scores.parquet` |
-| One-shot pipeline | `run_and_evaluate.py` | table + `ue_scores.parquet` |
+| Генерация | `generate.py` | `generations.json`, `.attn.npz`, `.log` |
+| Оценка сохранённых генераций | `evaluate.py` | таблица метрик, `ue_scores.parquet` |
+| Монолитный запуск | `run_and_evaluate.py` | таблица метрик, `ue_scores.parquet` |
 
-## Repository Layout
+Основной рекомендуемый режим: сначала `generate.py`, затем `evaluate.py`. Так генерации можно переоценивать разными метриками без повторного инференса.
 
-| Path | Purpose |
+## Структура
+
+| Путь | Назначение |
 |---|---|
-| `configs/` | YAML configs for dataset/model/prompt/runtime |
-| `src/` | Core logic (generation helpers, parsing, UE wiring, metrics) |
-| `scripts/run_all.sh` | Batch multi-run orchestration |
-| `scripts/run_eval.sh` | Evaluation orchestration |
-| `results/<model>/<dataset>/...` | Experiment artifacts |
-| `lm-polygraph/` | Local dependency used for selected estimators/metrics |
+| `configs/` | YAML-конфиги датасетов, моделей, промптов и runtime |
+| `src/generation.py` | Генерация, сбор token log-probs, компактных attention-диагоналей |
+| `src/attention_score_compat.py` | Локальный AttentionScore, совместимый с lm-polygraph и компактным attention-форматом |
+| `src/ue_estimators.py` | Единая обвязка UE-оценщиков |
+| `src/metrics/` | Accuracy/BERTScore/F1, AUROC, PRR, ECE |
+| `scripts/run_all.sh` | Batch-запуск `generate.py` + `evaluate.py` |
+| `scripts/run_eval.sh` | Batch-запуск монолитного `run_and_evaluate.py` |
+| `results/<model>/<dataset>/...` | Артефакты экспериментов |
+| `lm-polygraph/` | Submodule с используемыми оценщиками и метриками |
 
-## Dataset Configs
+## Датасеты
 
-Dataset definitions live in `configs/dataset/` and declare:
+Конфиги лежат в `configs/dataset/` и задают:
 
-- Hugging Face source: `hf_path`, optional `hf_config`, `split`
-- prompt input columns: `question_col`, optional `input_col`
-- gold-answer extraction: `gold_col`, `gold_parser`
+- источник Hugging Face: `hf_path`, опционально `hf_config`, `split`;
+- колонки входа: `question_col`, опционально `input_col`;
+- извлечение эталонного ответа: `gold_col`, `gold_parser`;
+- dataset-level overrides для модели, например `max_tokens`.
 
-Supported `gold_parser` modes:
+Поддерживаемые `gold_parser`:
 
-- `identity` — use the configured gold column as-is
-- `gsm8k_hash` — extract the final answer after `####`
-- `boxed` — extract the final `\boxed{...}` span from the configured gold column
+- `identity` — взять значение из `gold_col` как есть;
+- `gsm8k_hash` — извлечь ответ после `####`;
+- `boxed` — извлечь финальный `\boxed{...}` из `gold_col`.
 
-Current dataset configs include:
+Текущие конфиги включают `gsm8k`, `ru_gsm8k`, `math500`, `ru_math500`, `ru_alpaca`, `omnimath`, `putnam_axiom_v1`, `putnam_axiom_v2`.
 
-- `gsm8k`, `ru_gsm8k`
-- `math500`, `ru_math500`
-- `ru_alpaca`
-- `omnimath`
-- `putnam_axiom_v1`
-- `putnam_axiom_v2`
+Для Putnam-AXIOM оба конфига используют split `full_eval`; `v1` берёт вопрос из `problem`, `v2` из `original_problem`, а gold answer извлекается из `solution` через `boxed`.
 
-For `Putnam-AXIOM`, both configs use the `full_eval` split:
+## Devcontainer
 
-- `putnam_axiom_v1` uses `problem`
-- `putnam_axiom_v2` uses `original_problem`
-- both parse the gold answer from `solution` via `gold_parser: boxed`
+1. Откройте репозиторий в VS Code.
+2. Выберите **Reopen in Container**.
+3. Запускайте команды из терминала контейнера.
 
-## Quick Start (.devcontainer)
+Devcontainer устанавливает зависимости из `.devcontainer/requirements-dev.txt` и `lm-polygraph/requirements.txt`. В Dockerfile отдельно закреплён `torch==2.9.1` под CUDA 13, поэтому requirements lm-polygraph устанавливаются без `--ignore-installed`, чтобы не заменить CUDA wheel.
 
-1. Open the repo in VS Code.
-2. Select **Reopen in Container**.
-3. Run from the container terminal.
+## Типовой Запуск
 
-The devcontainer installs dependencies from `.devcontainer/requirements-dev.txt`.
-
-## Typical Commands
-
-### 1) Generate
+### 1. Генерация
 
 ```bash
 python generate.py \
@@ -71,7 +66,9 @@ python generate.py \
   --output results/qwen2_5_math_1_5b/gsm8k/generations.json
 ```
 
-### 2) Evaluate saved generations
+`generate.py` всегда вызывает `generate_batch(..., collect_attention=True)`. Помимо текста и log-probs сохраняются token ids и `.attn.npz` с компактными attention-диагоналями для AttentionScore, если модель/attention backend их вернули.
+
+### 2. Оценка
 
 ```bash
 python evaluate.py \
@@ -83,7 +80,9 @@ python evaluate.py \
   --output results/qwen2_5_math_1_5b/gsm8k/metrics.md
 ```
 
-### 3) One-shot run (generate + evaluate)
+`evaluate.py` автоматически считает доступные оценщики: `perplexity`, `maxprob`, `attention_score` при наличии `.attn.npz`, и `p_true`, если указан `--model` или `--model-config`.
+
+### 3. Монолитный запуск
 
 ```bash
 python run_and_evaluate.py \
@@ -92,40 +91,52 @@ python run_and_evaluate.py \
   --ue-estimators perplexity,maxprob,attention_score,p_true \
   --p-true-source both \
   --p-true-batch-size 1 \
+  --collect-attention \
   --output results/qwen2_5_math_1_5b/gsm8k/metrics.md
 ```
 
-## UE Estimators Used
+`run_and_evaluate.py` оставлен для сценариев, где нужно сгенерировать и оценить всё в одном процессе. Для воспроизводимых экспериментов удобнее разделённый режим `generate.py` + `evaluate.py`.
 
-| Estimator | Requires model at eval time | Notes |
+## UE-Оценщики
+
+| Оценщик | Нужна модель во время `evaluate.py` | Данные |
 |---|---|---|
-| `perplexity` | No | From saved token log-likelihoods |
-| `maxprob` | No | Maximum sequence probability |
-| `attention_score` | No (if attention saved) | Needs attention maps from generation |
-| `p_true` | Yes | Uses PromptCalculator with configurable source |
+| `perplexity` | Нет | `greedy_log_likelihoods` из JSON |
+| `maxprob` | Нет | `greedy_log_likelihoods` из JSON |
+| `attention_score` | Нет | `.attn.npz` рядом с JSON |
+| `p_true` | Да | Загружает whitebox-модель и использует `PromptCalculator` |
 
-`P(True)` source modes:
-- `final`: score from extracted final answer
-- `full`: score from full generated solution
-- `both`: evaluate both and report as separate estimators
+Режимы `P(True)`:
 
-## Quality Metrics
+- `final` — оценивать извлечённый финальный ответ;
+- `full` — оценивать полный сгенерированный текст;
+- `both` — посчитать оба варианта отдельными строками.
 
-- `accuracy` (exact final-answer match)
-- `bertscore` (semantic similarity; can be softer than exact math correctness)
-- `f1` (token-overlap F1 on extracted final answers; includes explicit empty-answer handling)
+## AttentionScore
 
-## Saved Artifacts
+В старом варианте сохранялся generated-token attention-блок формы `(1, heads, gen_len, gen_len)`, а lm-polygraph использовал только его диагональ.
 
-| File | Meaning |
+Текущий код сохраняет только эту диагональ: `(1, heads, gen_len)`. Это даёт тот же AttentionScore для того же attention-блока, но экономит место и память. Сбор attention выполняется отдельным teacher-forced forward pass по фактическим token ids `prompt_ids + generated_token_ids`, а не по повторно токенизированной строке.
+
+## Метрики Качества
+
+- `accuracy` — строгий exact match финального ответа;
+- `bertscore` — семантическая близость;
+- `f1` — token-overlap F1 по извлечённым финальным ответам, включая явную обработку пустых ответов.
+
+## Артефакты
+
+| Файл | Содержимое |
 |---|---|
-| `generations.json` | preds, golds, raw_texts, log-likelihoods, prompts, metadata |
-| `*.attn.npz` | attention arrays (if collected) |
-| `metrics.md` / stdout | aggregate metrics table |
-| `ue_scores.parquet` | per-sample UE values with metadata and `used_in_metrics` flag |
+| `generations.json` | `preds`, `golds`, `raw_texts`, `log_likelihoods`, `all_prompts`, `all_greedy_tokens`, metadata |
+| `generations.attn.npz` | Компактные attention-диагонали по валидным примерам, `_index`, `_total` |
+| `generations.log` | DEBUG-лог генерации |
+| `metrics.md` или stdout | Итоговая таблица метрик |
+| `ue_scores.parquet` | Per-sample UE scores, `is_finite`, `used_in_metrics`, metadata |
 
-## Notes
+## Замечания
 
-- `P(True)` uses tokenizer-level scoring for the token "True" and requires tokenizer compatibility.
-- Non-finite `P(True)` values (NaN/Inf) are excluded from metric aggregation, logged, and preserved in `ue_scores.parquet`.
-- Default `--p-true-batch-size` is `1` (safe VRAM default).
+- `P(True)` требует, чтобы строка `"True"` токенизировалась в один ожидаемый токен для выбранной модели.
+- Невалидные значения `P(True)` (`NaN`/`Inf`) исключаются из агрегированных метрик, но сохраняются в `ue_scores.parquet`.
+- Безопасное значение `--p-true-batch-size` по умолчанию: `1`.
+- Если `.attn.npz` отсутствует или пустой, `attention_score` пропускается.

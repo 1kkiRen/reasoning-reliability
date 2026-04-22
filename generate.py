@@ -263,11 +263,17 @@ def main() -> None:
     attn_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
     attn_config.sliding_window = None
     load_kwargs["config"] = attn_config
-    load_kwargs["attn_implementation"] = "eager"
+    if bool(model_cfg.get("enforce_eager", False)):
+        load_kwargs["attn_implementation"] = "eager"
     # Eager attention нестабилен с float16 -> переключаем на bfloat16.
-    if load_kwargs["torch_dtype"] == torch.float16:
+    if bool(model_cfg.get("enforce_eager", False)) and load_kwargs["torch_dtype"] == torch.float16:
         load_kwargs["torch_dtype"] = torch.bfloat16
         logging.info("Переключение на bfloat16 для надёжного сбора attention.")
+
+    if not bool(model_cfg.get("enforce_eager", False)):
+        load_kwargs.pop("attn_implementation", None)
+        load_kwargs["torch_dtype"] = resolve_dtype(dtype)
+        logging.info("Using the model default attention backend for generation.")
 
     model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
     model.eval()
@@ -276,7 +282,7 @@ def main() -> None:
     # -- генерация с автоопределением размера батча по VRAM --
     PROBE_BATCH_SIZE = 16      # размер пробного батча
     TARGET_FILL      = 0.75   # целевая загрузка VRAM
-    OOM_STEP         = 17      # процент уменьшения батча при OOM
+    OOM_STEP         = 50      # процент уменьшения батча при OOM
 
     preds: List[str] = []
     raw_texts: List[str] = []
@@ -309,7 +315,7 @@ def main() -> None:
         total_per_gpu    = []
 
     # ── 2. Пробный батч ───────────────────────────────────────────────────
-    current_probe_size = min(PROBE_BATCH_SIZE, n_total)
+    current_probe_size = min(PROBE_BATCH_SIZE, n_total, max(1, args.batch_size))
     logging.info("AUTO-BS: пробный батч (%d примеров)...", current_probe_size)
     probe_results = None
     while current_probe_size >= 1:
@@ -362,12 +368,15 @@ def main() -> None:
                 max_bs_per_gpu[-1],
             )
 
-        current_batch_size = min(max_bs_per_gpu)  # ограничивающий GPU
-        bottleneck = max_bs_per_gpu.index(current_batch_size)
+        auto_batch_size = min(max_bs_per_gpu)  # ограничивающий GPU
+        current_batch_size = min(auto_batch_size, max(1, args.batch_size))
+        bottleneck = max_bs_per_gpu.index(auto_batch_size)
         logging.info(
             "AUTO-BS: оптимальный bs=%d (≈%.0f%% VRAM, ограничивающий GPU %d)",
             current_batch_size, TARGET_FILL * 100, bottleneck,
         )
+        if current_batch_size < auto_batch_size:
+            logging.info("AUTO-BS: capped by --batch-size=%d.", args.batch_size)
     else:
         current_batch_size = args.batch_size
         logging.warning("AUTO-BS: CUDA недоступна, используем --batch-size=%d.", current_batch_size)

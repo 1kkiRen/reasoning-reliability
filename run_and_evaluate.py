@@ -338,10 +338,13 @@ def main() -> None:
         config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
         config.sliding_window = None
         load_kwargs["config"] = config
-        load_kwargs["attn_implementation"] = "eager"
-        if load_kwargs["torch_dtype"] == torch.float16:
+        if bool(model_cfg.get("enforce_eager", False)):
+            load_kwargs["attn_implementation"] = "eager"
+        if bool(model_cfg.get("enforce_eager", False)) and load_kwargs["torch_dtype"] == torch.float16:
             print("NOTE: Switching to bfloat16 for reliable attention collection.", file=sys.stderr)
             load_kwargs["torch_dtype"] = torch.bfloat16
+        if not bool(model_cfg.get("enforce_eager", False)):
+            print("Using the model default attention backend for generation.", file=sys.stderr)
 
     model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
     model.eval()

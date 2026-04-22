@@ -6,4 +6,4 @@ solution_col: "solution"
 gold_col: "solution"
 gold_parser: "boxed"
 model:
-  max_tokens: 4096
+  max_tokens: 2048
