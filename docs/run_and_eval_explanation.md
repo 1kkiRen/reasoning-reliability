@@ -231,7 +231,7 @@ if _src not in sys.path:
 
 Модуль импортируется через `import polygraph_setup` в начале каждого файла, который использует lm-polygraph. Python гарантирует, что тело модуля выполняется только один раз, поэтому множественные `import polygraph_setup` безопасны.
 
-Импорты компонентов lm-polygraph выполняются после `src.polygraph_setup`. AttentionScore берётся из локального `src.attention_score_compat`, потому что текущий пайплайн сохраняет компактные диагонали attention, а не полные матрицы.
+Импорты компонентов lm-polygraph выполняются после `src.polygraph_setup`. AttentionScore берётся из локального `src.attention_score_compat`, потому что текущий пайплайн сохраняет компактные диагонали attention вместо полных матриц.
 
 ---
 
@@ -380,7 +380,7 @@ class BatchResult:
 - `generate.py` всегда отключает `sliding_window` в конфиге модели.
 - `attn_implementation="eager"` и переход на `bfloat16` включаются только если в model config задано `enforce_eager: true`; иначе используется backend модели по умолчанию.
 - Если `br.attention = None`, данные AttentionScore для этого примера не собраны; при оценке такой пример получает `NaN` для AttentionScore.
-- Компактная диагональ даёт тот же AttentionScore, что и старый сохранённый generated-token блок `(1, heads, gen_len, gen_len)`, потому что формула lm-polygraph использует только `np.diag(attn)`.
+- Компактная диагональ полностью определяет AttentionScore для сохранённого generated-token attention-блока, потому что формула использует только `np.diag(attn)`.
 
 ---
 
@@ -595,7 +595,7 @@ OOM_STEP         = 50    # % уменьшения батча при OOM
 
 ```
 1. Настройка логирования (консоль INFO, файл DEBUG в <output_dir>/<name>.log)
-2. Фиксация сида (SEED=42): Python / NumPy / Torch / CUDA
+2. Разрешение сида через `resolve_seed(--seed, runtime.seed, default=42)` и настройка воспроизводимости через `configure_reproducibility()`: Python / NumPy / Torch / CUDA, deterministic algorithms, TF32 off
 3. Загрузка конфигов: dataset, model, prompt, runtime
 4. Загрузка датасета с HuggingFace, формирование промптов
 5. Загрузка модели и токенизатора:
@@ -618,9 +618,9 @@ OOM_STEP         = 50    # % уменьшения батча при OOM
 
 #### Формат выходных файлов
 
-- **`<output>.json`** — preds, golds, raw_texts, log_likelihoods, all_prompts, all_greedy_tokens.
+- **`<output>.json`** — preds, golds, raw_texts, log_likelihoods, all_prompts, all_greedy_tokens, metadata (`model_name`, `dataset`, `seed`, `deterministic_algorithms`, `attention_format`).
 - **`<output>.attn.npz`** — компактные диагонали attention формы `(1, heads, gen_len)` (sparse: только для примеров с `attention != None`),
-  ключи: строковые индексы, плюс `_index` (валидные индексы) и `_total` (всего примеров).
+  ключи: строковые индексы, плюс `_index` (валидные индексы), `_total` (всего примеров) и `_format`.
 - **`<output>.log`** — полный DEBUG-лог генерации.
 
 ---
@@ -634,6 +634,7 @@ OOM_STEP         = 50    # % уменьшения батча при OOM
 | `--generations` | обязательный | JSON-файл с генерациями (выход `generate.py`) |
 | `--model` | `None` | HF-имя или путь к модели (нужно только для P_true) |
 | `--model-config` | `None` | Конфиг модели из `configs/model/` (нужно только для P_true) |
+| `--seed` | metadata `generations.json` или `42` | Сид для детерминированной оценки и `P(True)` |
 | `--quality-metric` | `accuracy` | `accuracy`, `bertscore` или `f1` |
 | `--bertscore-lang` | `en` | Язык для BERTScore |
 | `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore |
@@ -662,24 +663,25 @@ OOM_STEP         = 50    # % уменьшения батча при OOM
 ```
 1. Разбор аргументов CLI.
 2. Загрузка `generations.json` и, если есть, соседнего `.attn.npz`.
-3. Определение доступных UE-оценщиков:
+3. Разрешение сида через `resolve_seed(--seed, metadata.seed, default=42)` и настройка воспроизводимости через `configure_reproducibility()`.
+4. Определение доступных UE-оценщиков:
    - `perplexity`, `maxprob` всегда;
    - `attention_score`, если есть непустой `.attn.npz`;
    - `p_true`, если задан `--model` или `--model-config`.
-4. Для `--p-true-source both` разворачивает `p_true` в `p_true_final` и `p_true_full`.
-5. При необходимости загружает whitebox-модель только для P(True).
-6. Формирует `extra_stats` для AttentionScore:
+5. Для `--p-true-source both` разворачивает `p_true` в `p_true_final` и `p_true_full`.
+6. При необходимости загружает whitebox-модель только для P(True).
+7. Формирует `extra_stats` для AttentionScore:
    - `greedy_tokens`;
    - `forwardpass_attention_weights`.
-7. Опционально загружает BERTScore модель.
-8. Создаёт `MetricContext`.
-9. Один раз считает quality через `QualityMetric`.
-10. Для каждого UE-оценщика:
+8. Опционально загружает BERTScore модель.
+9. Создаёт `MetricContext`.
+10. Один раз считает quality через `QualityMetric`.
+11. Для каждого UE-оценщика:
     - вызывает `compute_uncertainty()`;
     - выбирает подходящий ECE-модуль через `ece_metric_for_ue()`;
     - считает PRR, AUROC и соответствующий ECE.
-11. Сохраняет per-sample UE scores в parquet.
-12. Формирует и выводит таблицу результатов.
+12. Сохраняет per-sample UE scores в parquet.
+13. Формирует и выводит таблицу результатов.
 ```
 
 ### Управление памятью GPU
@@ -767,7 +769,7 @@ $$\text{Perplexity}_i = -\frac{1}{T_i} \sum_{t=1}^{T_i} \log p(y_t | y_{<t}, x)$
 
 **Что измеряет:** Насколько «сфокусировано» внимание модели при генерации. Основан на диагональных элементах attention-матрицы (self-attention).
 
-В текущем пайплайне в `.attn.npz` сохраняется не полная матрица attention, а только generated-token диагональ выбранного среднего слоя. Это эквивалентно старому расчёту AttentionScore по generated-token attention-блоку, потому что формула использует только диагональные элементы.
+В текущем пайплайне в `.attn.npz` сохраняется не полная матрица attention, а только generated-token диагональ выбранного среднего слоя. Этого достаточно для вычисления AttentionScore, потому что формула использует только диагональные элементы.
 
 **Формула:**
 $$\text{AttentionScore}_i = -\frac{1}{H} \sum_{h=1}^{H} \sum_{t} \log\, a_{h,t,t}^{(\ell)}$$

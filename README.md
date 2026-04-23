@@ -66,7 +66,7 @@ python generate.py \
   --output results/qwen2_5_math_1_5b/gsm8k/generations.json
 ```
 
-`generate.py` всегда вызывает `generate_batch(..., collect_attention=True)`. Помимо текста и log-probs сохраняются token ids и `.attn.npz` с компактными attention-диагоналями для AttentionScore, если модель/attention backend их вернули.
+`generate.py` всегда вызывает `generate_batch(..., collect_attention=True)`. Помимо текста и log-probs сохраняются token ids и `.attn.npz` с компактными attention-диагоналями для AttentionScore, если модель/attention backend их вернули. Сид берётся из `--seed` или runtime-конфига и записывается в metadata выходного JSON.
 
 ### 2. Оценка
 
@@ -114,9 +114,7 @@ python run_and_evaluate.py \
 
 ## AttentionScore
 
-В старом варианте сохранялся generated-token attention-блок формы `(1, heads, gen_len, gen_len)`, а lm-polygraph использовал только его диагональ.
-
-Текущий код сохраняет только эту диагональ: `(1, heads, gen_len)`. Это даёт тот же AttentionScore для того же attention-блока, но экономит место и память. Сбор attention выполняется отдельным teacher-forced forward pass по фактическим token ids `prompt_ids + generated_token_ids`, а не по повторно токенизированной строке.
+`generate.py` сохраняет только generated-token диагональ выбранного attention-блока: `(1, heads, gen_len)`. Этого достаточно для вычисления `AttentionScore`, потому что формула использует только диагональные элементы. Сбор attention выполняется отдельным teacher-forced forward pass по фактическим token ids `prompt_ids + generated_token_ids`, а не по повторно токенизированной строке.
 
 ## Метрики Качества
 
@@ -128,8 +126,8 @@ python run_and_evaluate.py \
 
 | Файл | Содержимое |
 |---|---|
-| `generations.json` | `preds`, `golds`, `raw_texts`, `log_likelihoods`, `all_prompts`, `all_greedy_tokens`, metadata |
-| `generations.attn.npz` | Компактные attention-диагонали по валидным примерам, `_index`, `_total` |
+| `generations.json` | `preds`, `golds`, `raw_texts`, `log_likelihoods`, `all_prompts`, `all_greedy_tokens`, metadata (`seed`, `deterministic_algorithms`, `attention_format`) |
+| `generations.attn.npz` | Компактные attention-диагонали по валидным примерам, `_index`, `_total`, `_format` |
 | `generations.log` | DEBUG-лог генерации |
 | `metrics.md` или stdout | Итоговая таблица метрик |
 | `ue_scores.parquet` | Per-sample UE scores, `is_finite`, `used_in_metrics`, metadata |
@@ -140,3 +138,4 @@ python run_and_evaluate.py \
 - Невалидные значения `P(True)` (`NaN`/`Inf`) исключаются из агрегированных метрик, но сохраняются в `ue_scores.parquet`.
 - Безопасное значение `--p-true-batch-size` по умолчанию: `1`.
 - Если `.attn.npz` отсутствует или пустой, `attention_score` пропускается.
+- `evaluate.py` по умолчанию использует `seed` из metadata файла генераций; `--seed` позволяет переопределить его для детерминированной оценки и `P(True)`.

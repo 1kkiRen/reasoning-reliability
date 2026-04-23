@@ -1,7 +1,6 @@
 import argparse
 import copy
 import math
-import random
 import sys
 import time
 from pathlib import Path
@@ -30,6 +29,7 @@ from src.config_loader import (
 from src.formatting import fmt, render_latex, render_markdown
 from src.generation import generate_batch, resolve_dtype
 from src.metrics import MetricContext, get_metrics
+from src.reproducibility import DEFAULT_SEED, configure_reproducibility, resolve_seed
 from src.ue_estimators import (
     P_TRUE_DEFAULT,
     P_TRUE_FINAL,
@@ -193,7 +193,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--do-sample", action="store_true", default=None, help="Force sampling.")
     p.add_argument("--temperature", type=float, default=None, help="Sampling temperature.")
     p.add_argument("--top-p", type=float, default=None, help="Top-p nucleus sampling.")
-    p.add_argument("--seed", type=int, default=42, help="Random seed.")
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed; defaults to the runtime config seed.",
+    )
 
     # -- настройки оценки --
     p.add_argument(
@@ -264,15 +269,6 @@ def main() -> None:
     args = parse_args()
 
     # -- воспроизводимость --
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
-    if hasattr(torch.backends, "cudnn"):
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-    print(f"Seed set to {args.seed}.", file=sys.stderr)
 
     # -- загрузка конфигураций --
     ds_cfg, ds_model_overrides = load_dataset_config(args.dataset)
@@ -281,6 +277,9 @@ def main() -> None:
     runtime_cfg = load_runtime_config(args.runtime_config)
 
     model_cfg.update(ds_model_overrides)
+    seed = resolve_seed(args.seed, runtime_cfg.get("seed"), default=DEFAULT_SEED)
+    configure_reproducibility(seed)
+    print(f"Seed set to {seed}. deterministic_algorithms=True", file=sys.stderr)
 
     # -- определение итоговых значений --
     model_name = args.model if args.model else model_cfg["name"]
