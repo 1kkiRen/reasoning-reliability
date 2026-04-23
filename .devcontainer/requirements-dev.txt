@@ -5,14 +5,7 @@ ipywidgets
 widgetsnbextension
 datasets
 huggingface-hub
-transformers
 tqdm
-pandas
-scipy
-scikit-learn
-accelerate
-bitsandbytes
-protobuf
 black
 flake8
 ipython
