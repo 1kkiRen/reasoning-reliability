@@ -8,12 +8,12 @@ from tqdm import tqdm
 
 import src.polygraph_setup
 
-from lm_polygraph.estimators.attention_score import AttentionScore
 from lm_polygraph.estimators.max_probability import MaximumSequenceProbability
 from lm_polygraph.estimators.perplexity import Perplexity
 from lm_polygraph.estimators.p_true import PTrue
 from lm_polygraph.stat_calculators.prompt import PromptCalculator
 from lm_polygraph.utils.model import WhiteboxModel
+from src.attention_score_compat import AttentionScore
 
 try:
     from typing import TYPE_CHECKING

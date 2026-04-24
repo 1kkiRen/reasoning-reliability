@@ -1,6 +1,7 @@
 {
   "name": "LLM-Confidence-Experiments",
   "build": {
+    "context": "..",
     "dockerfile": "Dockerfile",
     "args": {}
   },

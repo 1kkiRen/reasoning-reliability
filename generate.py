@@ -1,7 +1,7 @@
 """
 Генерация ответов с сохранением всех метаданных для последующей оценки.
 
-Сид фиксирован на 42.
+Сид берётся из CLI/runtime-конфига.
 Всегда собирает карты внимания (нужны для эстиматора AttentionScore).
 
 Пример использования:
@@ -21,7 +21,6 @@ import argparse
 import gc
 import json
 import logging
-import random
 import sys
 import time
 from pathlib import Path
@@ -42,6 +41,7 @@ from src.config_loader import (
     load_runtime_config,
 )
 from src.generation import generate_batch, resolve_dtype
+from src.reproducibility import DEFAULT_SEED, configure_reproducibility, resolve_seed
 
 
 def _is_oom(exc: BaseException) -> bool:
@@ -51,8 +51,7 @@ def _is_oom(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
 
 
-# ── фиксированный сид ───────────────────────────────────────────────────────
-SEED = 42
+# ── воспроизводимость ───────────────────────────────────────────────────────
 
 
 # ── сохранение результатов ──────────────────────────────────────────────────
@@ -73,16 +72,19 @@ def save_generations(
     all_prompts: List[str],
     all_greedy_tokens: List[Optional[List[int]]],
     all_attention: List[Optional[np.ndarray]],
+    seed: int,
 ) -> None:
     """Сохраняет данные генерации в JSON (+ .attn.npz для карт внимания)."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
 
     payload: Dict[str, Any] = {
-        "version": 1,
+        "version": 2,
         "metadata": {
             "model_name": model_name,
             "dataset": dataset,
-            "seed": SEED,
+            "seed": seed,
+            "deterministic_algorithms": True,
+            "attention_format": "diag_generated_block",
         },
         "preds": preds,
         "golds": golds,
@@ -105,6 +107,7 @@ def save_generations(
             **{str(i): all_attention[i] for i in valid_indices},
             _index=np.array(valid_indices, dtype=np.int64),
             _total=np.array([len(all_attention)], dtype=np.int64),
+            _format=np.array(["diag_generated_block"]),
         )
         logging.info("Карты внимания сохранены: %s", attn_path)
     else:
@@ -117,12 +120,13 @@ def parse_args() -> argparse.Namespace:
     available_datasets = list_configs("dataset")
     available_models = list_configs("model")
     available_prompts = list_configs("prompt")
+    available_runtimes = list_configs("runtime")
 
     p = argparse.ArgumentParser(
         description=(
             "Генерирует ответы модели и сохраняет все метаданные "
             "(preds, golds, log_likelihoods, attention) для последующей оценки. "
-            f"Сид фиксирован на {SEED}."
+            "Сид берётся из --seed или runtime-конфига."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -134,6 +138,8 @@ def parse_args() -> argparse.Namespace:
                    help="Конфиг модели (configs/model/).")
     p.add_argument("--prompt-config", default="qwen_math", choices=available_prompts,
                    help="Конфиг промпта (configs/prompt/).")
+    p.add_argument("--runtime-config", default="default", choices=available_runtimes,
+                   help="Конфиг runtime (configs/runtime/).")
 
     # -- переопределения --
     p.add_argument("--model", default=None, help="Путь / HF-имя модели (переопределяет конфиг).")
@@ -143,6 +149,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--do-sample", action="store_true", default=None, help="Включить сэмплинг.")
     p.add_argument("--temperature", type=float, default=None, help="Температура сэмплинга.")
     p.add_argument("--top-p", type=float, default=None, help="Top-p (nucleus sampling).")
+    p.add_argument("--seed", type=int, default=None, help="Сид; по умолчанию из runtime-конфига.")
     p.add_argument("--batch-size", type=int, default=64, help="Размер батча.")
     p.add_argument(
         "--log-level", default="INFO",
@@ -187,23 +194,16 @@ def main() -> None:
     logging.root.addHandler(file_handler)
     logging.info("Лог записывается в %s", log_file)
 
-    # -- фиксируем сид --
-    random.seed(SEED)
-    np.random.seed(SEED)
-    torch.manual_seed(SEED)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(SEED)
-    if hasattr(torch.backends, "cudnn"):
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-    logging.info("Сид зафиксирован: %d.", SEED)
-
     # -- конфиги --
     ds_cfg, ds_model_overrides = load_dataset_config(args.dataset)
     model_cfg = load_model_config(args.model_config)
     prompt_cfg = load_prompt_config(args.prompt_config)
-    runtime_cfg = load_runtime_config("default")
+    runtime_cfg = load_runtime_config(args.runtime_config)
     model_cfg.update(ds_model_overrides)
+
+    seed = resolve_seed(args.seed, runtime_cfg.get("seed"), default=DEFAULT_SEED)
+    configure_reproducibility(seed)
+    logging.info("Сид зафиксирован: %d. deterministic_algorithms=True", seed)
 
     model_name  = args.model       or model_cfg["name"]
     dtype       = args.dtype       or model_cfg.get("dtype", "float16")
@@ -263,11 +263,17 @@ def main() -> None:
     attn_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
     attn_config.sliding_window = None
     load_kwargs["config"] = attn_config
-    load_kwargs["attn_implementation"] = "eager"
+    if bool(model_cfg.get("enforce_eager", False)):
+        load_kwargs["attn_implementation"] = "eager"
     # Eager attention нестабилен с float16 -> переключаем на bfloat16.
-    if load_kwargs["torch_dtype"] == torch.float16:
+    if bool(model_cfg.get("enforce_eager", False)) and load_kwargs["torch_dtype"] == torch.float16:
         load_kwargs["torch_dtype"] = torch.bfloat16
         logging.info("Переключение на bfloat16 для надёжного сбора attention.")
+
+    if not bool(model_cfg.get("enforce_eager", False)):
+        load_kwargs.pop("attn_implementation", None)
+        load_kwargs["torch_dtype"] = resolve_dtype(dtype)
+        logging.info("Using the model default attention backend for generation.")
 
     model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
     model.eval()
@@ -276,7 +282,7 @@ def main() -> None:
     # -- генерация с автоопределением размера батча по VRAM --
     PROBE_BATCH_SIZE = 16      # размер пробного батча
     TARGET_FILL      = 0.75   # целевая загрузка VRAM
-    OOM_STEP         = 17      # процент уменьшения батча при OOM
+    OOM_STEP         = 50      # процент уменьшения батча при OOM
 
     preds: List[str] = []
     raw_texts: List[str] = []
@@ -309,7 +315,7 @@ def main() -> None:
         total_per_gpu    = []
 
     # ── 2. Пробный батч ───────────────────────────────────────────────────
-    current_probe_size = min(PROBE_BATCH_SIZE, n_total)
+    current_probe_size = min(PROBE_BATCH_SIZE, n_total, max(1, args.batch_size))
     logging.info("AUTO-BS: пробный батч (%d примеров)...", current_probe_size)
     probe_results = None
     while current_probe_size >= 1:
@@ -362,12 +368,15 @@ def main() -> None:
                 max_bs_per_gpu[-1],
             )
 
-        current_batch_size = min(max_bs_per_gpu)  # ограничивающий GPU
-        bottleneck = max_bs_per_gpu.index(current_batch_size)
+        auto_batch_size = min(max_bs_per_gpu)  # ограничивающий GPU
+        current_batch_size = min(auto_batch_size, max(1, args.batch_size))
+        bottleneck = max_bs_per_gpu.index(auto_batch_size)
         logging.info(
             "AUTO-BS: оптимальный bs=%d (≈%.0f%% VRAM, ограничивающий GPU %d)",
             current_batch_size, TARGET_FILL * 100, bottleneck,
         )
+        if current_batch_size < auto_batch_size:
+            logging.info("AUTO-BS: capped by --batch-size=%d.", args.batch_size)
     else:
         current_batch_size = args.batch_size
         logging.warning("AUTO-BS: CUDA недоступна, используем --batch-size=%d.", current_batch_size)
@@ -465,6 +474,7 @@ def main() -> None:
         all_prompts=all_prompts,
         all_greedy_tokens=all_greedy_tokens,
         all_attention=all_attention,
+        seed=seed,
     )
 
 
