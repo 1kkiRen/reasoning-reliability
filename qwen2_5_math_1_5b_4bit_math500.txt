@@ -1,3 +1,0 @@
-| Model                           | Dataset | Quality   | N   | Accuracy | MeanQuality | AUROC  | ECE_AttentionScore | ECE_Perplexity | PRR    | PRR_norm |
-| ------------------------------- | ------- | --------- | --- | -------- | ----------- | ------ | ------------------ | -------------- | ------ | -------- |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | math500 | bertscore | 500 | 0.2000   | 0.8409      | 0.0955 | 0.1319             | 0.3473         | 0.6496 | -1.3643  |
