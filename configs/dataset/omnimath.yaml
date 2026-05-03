@@ -6,5 +6,9 @@ answer_col: "answer"
 solution_col: "solution"
 gold_col: "answer"
 gold_parser: "identity"
+selection:
+  type: "random_subset"
+  size: 500
+  preserve_order: true
 model:
   max_tokens: 2048

@@ -40,6 +40,7 @@ from src.config_loader import (
     load_prompt_config,
     load_runtime_config,
 )
+from src.dataset_selection import apply_dataset_selection
 from src.generation import generate_batch, resolve_dtype
 from src.reproducibility import DEFAULT_SEED, configure_reproducibility, resolve_seed
 
@@ -73,6 +74,8 @@ def save_generations(
     all_greedy_tokens: List[Optional[List[int]]],
     all_attention: List[Optional[np.ndarray]],
     seed: int,
+    source_indices: List[int],
+    dataset_selection: Dict[str, Any],
 ) -> None:
     """Сохраняет данные генерации в JSON (+ .attn.npz для карт внимания)."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -85,6 +88,7 @@ def save_generations(
             "seed": seed,
             "deterministic_algorithms": True,
             "attention_format": "diag_generated_block",
+            "dataset_selection": dataset_selection,
         },
         "preds": preds,
         "golds": golds,
@@ -92,6 +96,7 @@ def save_generations(
         "log_likelihoods": log_likelihoods,
         "all_prompts": all_prompts,
         "all_greedy_tokens": all_greedy_tokens,
+        "source_indices": source_indices,
     }
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -217,9 +222,24 @@ def main() -> None:
     # -- загрузка датасета --
     t0 = time.perf_counter()
     ds = load_dataset(ds_cfg["hf_path"], ds_cfg.get("hf_config"), split=ds_cfg["split"])
-    if limit:
-        ds = ds.select(range(min(limit, len(ds))))
-    logging.info("Датасет загружен (%d примеров): %.2fs", len(ds), time.perf_counter() - t0)
+    ds, source_indices, dataset_selection = apply_dataset_selection(
+        ds,
+        ds_cfg,
+        runtime_limit=limit,
+        seed=seed,
+    )
+    logging.info(
+        "Датасет загружен (%d/%d примеров): %.2fs",
+        len(ds),
+        dataset_selection["original_size"],
+        time.perf_counter() - t0,
+    )
+    logging.info(
+        "Выборка датасета: type=%s, seed=%d, сохранено индексов=%d",
+        dataset_selection["type"],
+        seed,
+        len(source_indices),
+    )
 
     all_prompts: List[str] = []
     all_golds: List[str] = []
@@ -475,6 +495,8 @@ def main() -> None:
         all_greedy_tokens=all_greedy_tokens,
         all_attention=all_attention,
         seed=seed,
+        source_indices=source_indices,
+        dataset_selection=dataset_selection,
     )
 
 

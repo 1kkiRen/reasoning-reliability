@@ -1,5 +1,6 @@
 import argparse
 import copy
+import json
 import math
 import sys
 import time
@@ -26,6 +27,7 @@ from src.config_loader import (
     load_prompt_config,
     load_runtime_config,
 )
+from src.dataset_selection import apply_dataset_selection
 from src.formatting import fmt, render_latex, render_markdown
 from src.generation import generate_batch, resolve_dtype
 from src.metrics import MetricContext, get_metrics
@@ -103,6 +105,24 @@ def _save_ue_scores_parquet(path: Path, rows: List[Dict[str, Any]]) -> None:
     table = pa.Table.from_pylist(rows)
     pq.write_table(table, str(path), compression="zstd")
     print(f"Saved UE scores parquet: {path}", file=sys.stderr)
+
+
+def _selection_manifest_path(
+    args: argparse.Namespace,
+    model_config_name: str,
+    dataset_name: str,
+) -> Path:
+    if args.output:
+        out = Path(args.output)
+        return out.with_name(f"{out.stem}_selection.json")
+    ue_scores_path = _default_ue_scores_output(args, model_config_name, dataset_name)
+    return ue_scores_path.with_name(f"{ue_scores_path.stem}_selection.json")
+
+
+def _save_selection_manifest(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Saved dataset selection manifest: {path}", file=sys.stderr)
 
 
 def _append_ue_rows(
@@ -353,10 +373,18 @@ def main() -> None:
     # -- загрузка датасета --
     t_ds_start = time.perf_counter()
     ds = load_dataset(ds_cfg["hf_path"], ds_cfg.get("hf_config"), split=ds_cfg["split"])
-    if limit:
-        ds = ds.select(range(min(limit, len(ds))))
+    ds, source_indices, dataset_selection = apply_dataset_selection(
+        ds,
+        ds_cfg,
+        runtime_limit=limit,
+        seed=seed,
+    )
     print(f"[TIMER] Dataset loading: {time.perf_counter() - t_ds_start:.2f}s", file=sys.stderr)
-    print(f"Dataset {args.dataset}: {len(ds)} examples.", file=sys.stderr)
+    print(
+        f"Dataset {args.dataset}: {len(ds)}/{dataset_selection['original_size']} examples "
+        f"(selection={dataset_selection['type']}, seed={seed}).",
+        file=sys.stderr,
+    )
 
     # -- настройка токенизатора --
     if tokenizer.pad_token_id is None:
@@ -642,6 +670,21 @@ def main() -> None:
 
     ue_scores_path = _default_ue_scores_output(args, args.model_config, args.dataset)
     _save_ue_scores_parquet(ue_scores_path, ue_score_rows)
+
+    selection_manifest = {
+        "version": 1,
+        "metadata": {
+            "model_name": model_name,
+            "dataset": args.dataset,
+            "seed": seed,
+            "dataset_selection": dataset_selection,
+        },
+        "source_indices": source_indices,
+    }
+    _save_selection_manifest(
+        _selection_manifest_path(args, args.model_config, args.dataset),
+        selection_manifest,
+    )
 
     if args.output:
         Path(args.output).write_text(table + "\n")

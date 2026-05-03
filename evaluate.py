@@ -194,6 +194,20 @@ def load_generations(path: str) -> Dict[str, Any]:
     print(f"[LOAD] Модель: {meta.get('model_name', '?')}, "
           f"датасет: {meta.get('dataset', '?')}, "
           f"seed: {meta.get('seed', '?')}", file=sys.stderr)
+    dataset_selection = meta.get("dataset_selection") or {}
+    source_indices = data.get("source_indices")
+    if source_indices is not None:
+        print(
+            "[LOAD] Dataset selection: "
+            f"{len(source_indices)}/{dataset_selection.get('original_size', '?')} samples, "
+            f"type={dataset_selection.get('type', '?')}, "
+            f"seed={dataset_selection.get('seed', '?')}",
+            file=sys.stderr,
+        )
+        if len(source_indices) != n:
+            raise ValueError(
+                f"source_indices length mismatch: expected {n}, got {len(source_indices)}"
+            )
 
     attn_path = _attn_path(path)
     if attn_path.exists():

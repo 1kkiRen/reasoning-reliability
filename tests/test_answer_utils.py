@@ -66,3 +66,5 @@ def test_load_dataset_config_putnam_variants_and_omnimath():
     assert putnam_v2["gold_parser"] == "boxed"
     assert omnimath["gold_col"] == "answer"
     assert omnimath["gold_parser"] == "identity"
+    assert omnimath["selection"]["type"] == "random_subset"
+    assert omnimath["selection"]["size"] == 500
