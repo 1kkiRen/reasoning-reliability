@@ -1,0 +1,11 @@
+name: ru_putnam_axiom_v1
+load_from_disk: true
+disk_path: data/translated/ru_putnam_axiom_v1
+split: full_eval
+question_col: problem
+solution_col: solution
+gold_col: solution
+gold_parser: boxed
+source_dataset: putnam_axiom_v1
+model:
+  max_tokens: 2048
