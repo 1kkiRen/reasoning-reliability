@@ -21,10 +21,8 @@ MODELS=(
     # Qwen Math
     qwen2_5_math_1_5b
     qwen2_5_math_1_5b_4bit
-    qwen2_5_math_1_5b_8bit
     qwen2_5_math_7b
     qwen2_5_math_7b_4bit
-    qwen2_5_math_7b_8bit
 
     # Qwen Instruct
     qwen2_5_1_5b_instruct
@@ -35,14 +33,26 @@ MODELS=(
 
     # Llemma
     llemma_7b
+
+    # 8bit
+    qwen2_5_math_1_5b_8bit
+    qwen2_5_math_7b_8bit
 )
 
 DATASETS=(
-    gsm8k
-    math500
-    # ru_alpaca
-    ru_gsm8k
-    ru_math500
+    # English datasets
+    # gsm8k
+    # math500
+    omnimath
+    # putnam_axiom_v1
+    # putnam_axiom_v2
+
+    # # Russian datasets
+    # ru_gsm8k
+    # ru_math500
+    # ru_omnimath
+    # ru_putnam_axiom_v1
+    # ru_putnam_axiom_v2
 )
 
 RESULTS_DIR="results"
@@ -130,7 +140,7 @@ for MODEL in "${MODELS[@]}"; do
             fi
 
 
-            if python generate.py \
+            if python3 generate.py \
                     --dataset "${DATASET}" \
                     --model-config "${MODEL}" \
                     --prompt-config "${PROMPT_CONFIG}" \
@@ -155,7 +165,7 @@ for MODEL in "${MODELS[@]}"; do
             BERTSCORE_LANG="en"
         fi
 
-        if python evaluate.py \
+        if python3 evaluate.py \
                 --generations "${GEN_FILE}" \
                 --model-config "${MODEL}" \
                 --output "${METRICS_FILE}" \

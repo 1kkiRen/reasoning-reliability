@@ -43,7 +43,7 @@
 ### Файловая структура
 
 ```
-generate.py                  ← генерация: CLI, загрузка модели, авто-батч по VRAM, сохранение JSON
+generate.py                  ← генерация: auto backend (vLLM или Transformers) + attention/logprobs, сохранение JSON
 evaluate.py                  ← оценка: загрузка генераций, UE-оценщики, метрики, таблица
 run_and_evaluate.py          ← устаревший монолитный скрипт (generation + evaluation вместе)
 
@@ -53,7 +53,7 @@ src/                         ← основной пакет библиотек�
   config_loader.py           ← загрузка YAML-конфигов
   answer_utils.py            ← extract_boxed_content(), parse_gold_answer()
   formatting.py              ← render_markdown(), render_latex(), fmt()
-  generation.py              ← generate_one(), generate_batch(), BatchResult, _attach_attention_maps()
+  generation.py              ← generate_one(), generate_batch(), BatchResult, attach_attention_maps()
   ue_estimators.py           ← compute_uncertainty(), ece_metric_for_ue(), ue_requires_whitebox()
   metrics/                   ← плагинная система метрик (авто-обнаружение)
     __init__.py              ← реестр: discover_metrics(), get_metrics(), get_all_columns()
@@ -347,17 +347,18 @@ class BatchResult:
 **Почему hook вместо `output_attentions=True` на все слои:** хранение всех attention-тензоров на GPU одновременно может потребовать сотни GB для длинных последовательностей. Hook перехватывает только один средний слой и немедленно переносит тензор на CPU.
 
 **Алгоритм (для каждого примера):**
-1. Конкатенирует промпт и сгенерированный текст; токенизирует полную последовательность.
-2. Определяет целевой слой: `target_layer = num_hidden_layers // 2` (средний слой).
-3. Регистрирует `register_forward_hook` на `model.model.layers[target_layer]`:
-   - Hook захватывает `out[1]` — self-attention weights, присутствующий при `output_attentions=True`.
-   - Немедленно переносит тензор на CPU: `.detach().cpu().float()`.
-4. Выполняет `model(**enc_full, output_attentions=True, use_cache=False)`.
-5. Удаляет hook. Результат в `captured[0]`: `(1, heads, seq, seq)` на CPU.
-6. Вырезает attention только по сгенерированным токенам: `attn[:, :, prompt_len:, prompt_len:]`.
-7. Проверяет валидность:
-   - NaN на диагонали: если 0% валидных элементов — `br.attention = None`.
-   - Shape mismatch — `br.attention = None`.
+1. Берёт сохранённые `prompt_ids` и `br.token_ids`, строит `full_ids = prompt_ids + br.token_ids`.
+2. Определяет длины `prompt_len`, `gen_len`, `total_len`.
+3. Находит decoder layers через `_decoder_layers()` и выбирает `target_layer = num_layers // 2`.
+4. Регистрирует pre-hook/forward-hook на self-attention модулях слоёв. Top-level forward вызывается с `output_attentions=False`, чтобы не включать recorder Transformers; pre-hook просит attention-веса только у target layer, а forward-hook удаляет/обнуляет большие attention-тензоры из выходов слоёв и для target layer извлекает диагональ generated-token блока:
+   ```python
+   gen_block = attn[:, prompt_len:prompt_len + gen_len, prompt_len:prompt_len + gen_len]
+   diag = torch.diagonal(gen_block, dim1=-2, dim2=-1)
+   ```
+5. Выполняет `model(input_ids=full_ids, attention_mask=ones, output_attentions=False, use_cache=False)`.
+6. Из logits этого же forward pass считает teacher-forced log-probs сгенерированных токенов.
+7. Сохраняет `br.attention = diag[np.newaxis, :, :]`, то есть форму `(1, heads, gen_len)`.
+8. Если attention forward ловит OOM, повторяет logits-only forward без attention и сохраняет log-probs, но `br.attention = None`.
 
 **Важные детали:**
 - Обрабатывается **по одному примеру** (не батчем) — каждый имеет свою длину последовательности.
@@ -546,7 +547,11 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--do-sample` | из конфига | Включить стохастический сэмплинг |
 | `--temperature` | из конфига | Температура сэмплирования |
 | `--top-p` | из конфига | Top-p (nucleus sampling) |
-| `--batch-size` | `64` | Стартовый размер батча (при CUDA — авто-настройка по VRAM) |
+| `--generation-backend` | `auto` | `auto`, `vllm` или `transformers`; в `auto` 8-bit модели генерируются через Transformers, остальные через vLLM |
+| `--batch-size` | `256` | Размер чанка запросов vLLM и чанка второй scoring-фазы |
+| `--vllm-tensor-parallel-size` | из model config или `CUDA_VISIBLE_DEVICES` | Tensor parallel size для vLLM |
+| `--vllm-gpu-memory-utilization` | из model config | Доля VRAM для vLLM KV-cache |
+| `--vllm-max-model-len` | `None` | Опциональный `max_model_len` для vLLM |
 | `--log-level` | `INFO` | Уровень логирования для консоли |
 | `--output` | обязательный | Путь к выходному JSON (карты внимания — в `.attn.npz` рядом) |
 
@@ -556,24 +561,23 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 - **Консоль (stderr)**: уровень `--log-level` (по умолчанию `INFO`).
 - **Файл**: тот же каталог, что и `--output`, расширение `.log`, уровень `DEBUG`.
 
-#### Авто-определение размера батча (VRAM)
+#### Двухфазная генерация
 
-При наличии CUDA скрипт автоматически рассчитывает оптимальный `batch_size`:
+В режиме `--generation-backend auto` скрипт выбирает backend так:
 
-```
-PROBE_BATCH_SIZE = 16   # размер пробного батча
-TARGET_FILL      = 0.85  # целевая загрузка VRAM
-OOM_STEP         = 5     # % уменьшения батча при OOM
-```
+- `quantization: 8bit` → честный Transformers decode + attention/logprobs той же 8-bit моделью;
+- остальные модели → двухфазный режим vLLM decode + Transformers scoring/attention.
 
-1. Записывает `baseline_per_gpu[i] = torch.cuda.memory_allocated(i)` после загрузки модели.
-2. Запускает `generate_batch()` на `min(PROBE_BATCH_SIZE, n_total)` примерах.
-3. Фиксирует `peak_per_gpu[i] = torch.cuda.max_memory_allocated(i)`.
-4. `delta[i] = peak - baseline` per GPU.
-5. `max_bs[i] = (total_vram[i] * TARGET_FILL - baseline[i]) / delta[i] * probe_size`.
-6. `batch_size = min(max_bs[i])` — ограничивающий GPU.
-7. При OOM в основном цикле: `batch_size -= batch_size * OOM_STEP // 100`, `empty_cache()`,
-   повторяет **тот же** батч (примеры не пропускаются).
+Двухфазный vLLM-режим использует две отдельные фазы:
+
+1. **vLLM decode** — быстрый autoregressive decode по отформатированным промптам. На этом этапе сохраняются `raw_texts`, извлечённые `preds` и `all_greedy_tokens`.
+2. **Transformers scoring/attention** — после очистки vLLM загружается Transformers-модель и выполняется teacher-forced forward по `prompt_ids + generated_token_ids`. Из этого прохода считаются `log_likelihoods` и компактные attention-диагонали для `AttentionScore`.
+
+`--batch-size` теперь задаёт размер чанка запросов в vLLM и размер чанка второй фазы. Внутри второй фазы примеры всё равно обрабатываются по одному в `attach_attention_maps()`, чтобы снизить риск OOM на длинных последовательностях.
+
+Для 8-bit Transformers backend загрузка остаётся в `float16` даже при `enforce_eager: true`: bitsandbytes 8-bit matmul всё равно приводит `bfloat16` activations к `float16`, а большой padded prefill может падать CUDA-ошибкой `invalid configuration argument`. Поэтому effective batch size дополнительно ограничивается по `batch_size * max_prompt_tokens <= 60000` и уменьшается дальше при такой CUDA-ошибке.
+
+Для 4-bit model config vLLM запускается с `bitsandbytes` load format. Для 8-bit bitsandbytes base-checkpoints vLLM decode отключён в честном режиме, чтобы не смешивать генерацию одной precision с scoring другой precision.
 
 #### Алгоритм `main()`
 
@@ -582,21 +586,27 @@ OOM_STEP         = 5     # % уменьшения батча при OOM
 2. Фиксация сида (SEED=42): Python / NumPy / Torch / CUDA
 3. Загрузка конфигов: dataset, model, prompt, runtime
 4. Загрузка датасета с HuggingFace, формирование промптов
-5. Загрузка модели и токенизатора:
-   - attn_implementation="eager"  (нужна для hook-based attention)
-   - config.sliding_window=None   (отключает скользящее окно Qwen2)
-   - torch_dtype → bfloat16       (float16 нестабилен с eager attention)
-   - BitsAndBytesConfig для 4bit/8bit — если задана квантизация в конфиге
-   - device_map="auto"            (авто-распределение по GPU)
-6. Аудит VRAM per GPU после загрузки
-7. Пробный батч → авто-расчёт оптимального batch_size
-8. Сохранение результатов пробного батча
-9. Основной цикл генерации батчами:
-   a. generate_batch() → List[BatchResult] (text, log_probs, token_ids, attention)
-   b. На OOM: batch_size -= 5% * batch_size, retry того же батча (примеры НЕ теряются)
-   c. extract_boxed_content() → финальный ответ из \boxed{}
-10. Оперативная проверка exact-match accuracy (INFO-лог)
-11. Сохранение в JSON + .attn.npz
+5. Загрузка токенизатора, применение chat template, сохранение `prompt_token_ids`.
+6. Выбор backend-а генерации:
+  a. `auto + quantization: 8bit` → Transformers decode + attention/logprobs;
+  b. `auto + не 8bit` → vLLM decode + Transformers scoring/attention;
+  c. явный `--generation-backend transformers` всегда использует Transformers;
+  d. явный `--generation-backend vllm` запрещён для 8-bit, чтобы не получить гибридные метрики.
+7. Если выбран vLLM: фаза 1 decode батчами/чанками:
+  a. `SamplingParams(max_tokens, temperature/top_p, seed)`;
+  b. сохранение `raw_texts` и generated token ids;
+  c. `extract_boxed_content()` → финальный ответ из \boxed{}.
+8. Очистка vLLM/distributed state и CUDA cache.
+9. Загрузка Transformers-модели для generation/scoring/attention:
+  - config.sliding_window=None   (отключает скользящее окно Qwen2)
+  - если `enforce_eager: true`: attn_implementation="eager"
+  - если включён eager и dtype=float16: torch_dtype → bfloat16, кроме 8-bit bitsandbytes backend
+  - BitsAndBytesConfig для 4bit/8bit — если задана квантизация в конфиге
+  - device_map="auto"            (авто-распределение по GPU)
+10. Если выбран Transformers backend: `generate_batch(..., collect_attention=True)` генерирует ответы и сразу собирает logprobs/attention той же моделью.
+11. Если выбран vLLM backend: teacher-forced forward по готовым `prompt_ids + generated_token_ids` через `attach_attention_maps()`.
+12. Оперативная проверка exact-match accuracy (INFO-лог).
+13. Сохранение в JSON + .attn.npz.
 ```
 
 #### Формат выходных файлов

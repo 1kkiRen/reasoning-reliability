@@ -6,5 +6,5 @@ top_logprobs: 20
 do_sample: false
 dtype: "float16"
 gpu_memory_utilization: 0.90
-tensor_parallel_size: 2
-enforce_eager: false
+tensor_parallel_size: 1
+enforce_eager: true

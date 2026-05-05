@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -345,3 +344,195 @@ def _attach_attention_maps(
         n_processed, t_fwd_sum, t_postprocess_sum, time.perf_counter() - t_attn_total,
     )
     return results
+
+
+def _attach_attention_maps(
+    model: Any,
+    prompt_token_ids: List[List[int]],
+    results: List[BatchResult],
+) -> List[BatchResult]:
+    """Collect compact generated-token attention diagonals and teacher-forced log-probs."""
+    t_attn_total = time.perf_counter()
+    t_fwd_sum = 0.0
+    t_postprocess_sum = 0.0
+    n_attn = 0
+    n_logprob = 0
+
+    try:
+        layers = _decoder_layers(model)
+    except AttributeError as exc:
+        logger.warning("%s AttentionScore will be unavailable.", exc)
+        layers = None
+
+    num_layers = len(layers) if layers is not None else int(getattr(model.config, "num_hidden_layers", 1))
+    target_layer = num_layers // 2
+    device = _model_input_device(model)
+
+    for idx, br in enumerate(results):
+        if br.token_ids is None or len(br.token_ids) == 0:
+            br.attention = None
+            br.log_probs = []
+            continue
+
+        prompt_ids = prompt_token_ids[idx]
+        full_ids = prompt_ids + br.token_ids
+        prompt_len = len(prompt_ids)
+        gen_len = len(br.token_ids)
+        total_len = len(full_ids)
+
+        if prompt_len <= 0 or gen_len <= 0 or total_len <= prompt_len:
+            logger.warning(
+                "Invalid attention dimensions: prompt_len=%d, gen_len=%d, total_len=%d. Skipping.",
+                prompt_len, gen_len, total_len,
+            )
+            br.attention = None
+            br.log_probs = [-30.0] * max(gen_len, 0)
+            continue
+
+        input_ids = torch.tensor([full_ids], dtype=torch.long, device=device)
+        attention_mask = torch.ones_like(input_ids)
+        captured_diag: Optional[torch.Tensor] = None
+        handles = []
+
+        if layers is not None:
+            def make_pre_hook(layer_idx: int):
+                def _pre_hook(module: Any, args: Any, kwargs: Dict[str, Any]) -> Any:
+                    if layer_idx != target_layer:
+                        return None
+                    updated_kwargs = dict(kwargs)
+                    updated_kwargs["output_attentions"] = True
+                    return args, updated_kwargs
+
+                return _pre_hook
+
+            def make_hook(layer_idx: int):
+                def _hook(module: Any, inp: Any, out: Any) -> Any:
+                    nonlocal captured_diag
+                    stripped, captured = _strip_attention_tensors(
+                        out,
+                        total_len,
+                        capture=layer_idx == target_layer,
+                    )
+                    if captured is not None and captured_diag is None:
+                        diag = _attention_diag(captured, prompt_len, gen_len, total_len)
+                        if diag is not None:
+                            captured_diag = diag
+                    return stripped
+
+                return _hook
+
+            for layer_idx, layer in enumerate(layers):
+                hook_module = getattr(layer, "self_attn", layer)
+                handles.append(
+                    hook_module.register_forward_pre_hook(make_pre_hook(layer_idx), with_kwargs=True)
+                )
+                handles.append(hook_module.register_forward_hook(make_hook(layer_idx)))
+
+        t_fwd = time.perf_counter()
+        model_outputs = None
+        try:
+            try:
+                with torch.inference_mode():
+                    model_outputs = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        output_attentions=False,
+                        use_cache=False,
+                    )
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+                if not _is_oom(exc) or layers is None:
+                    raise
+                logger.warning(
+                    "Attention forward OOM for example %d (seq_len=%d). Retrying logits only.",
+                    idx,
+                    total_len,
+                )
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                for handle in handles:
+                    handle.remove()
+                handles = []
+                captured_diag = None
+                with torch.inference_mode():
+                    model_outputs = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        output_attentions=False,
+                        use_cache=False,
+                    )
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+            if _is_oom(exc):
+                logger.warning(
+                    "Log-prob forward OOM for example %d (seq_len=%d). Using -30.0 placeholders.",
+                    idx,
+                    total_len,
+                )
+                br.log_probs = [-30.0] * gen_len
+                br.attention = None
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                continue
+            raise
+        finally:
+            for handle in handles:
+                handle.remove()
+        t_fwd_sum += time.perf_counter() - t_fwd
+
+        t_pp = time.perf_counter()
+        if model_outputs is not None and getattr(model_outputs, "logits", None) is not None:
+            br.log_probs = _generated_log_probs(model_outputs.logits, input_ids, prompt_len, gen_len)
+            n_logprob += 1
+        elif not br.log_probs:
+            br.log_probs = [-30.0] * gen_len
+
+        if captured_diag is None:
+            logger.warning(
+                "Hook did not capture attention for example %d at layer %d; storing log-probs only.",
+                idx,
+                target_layer,
+            )
+            br.attention = None
+        else:
+            diag = captured_diag.numpy().astype(np.float32, copy=False)
+            valid = np.isfinite(diag) & (diag > 0)
+            valid_pct = 100.0 * float(valid.sum()) / max(diag.size, 1)
+            logger.debug(
+                "ATTN diag example %d: shape=%s, valid%%=%.1f, sample=%s",
+                idx,
+                diag.shape,
+                valid_pct,
+                diag[0, : min(5, diag.shape[1])] if diag.size else [],
+            )
+
+            if valid_pct == 0.0:
+                logger.warning("Attention diagonal has 0%% valid values for example %d. Skipping.", idx)
+                br.attention = None
+            else:
+                br.attention = diag[np.newaxis, :, :]
+                n_attn += 1
+
+        t_postprocess_sum += time.perf_counter() - t_pp
+
+        del model_outputs, input_ids, attention_mask
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    logger.info(
+        "TIMER attn/logprobs %d examples: attention=%d, logprobs=%d, forward=%.2fs, postprocess=%.2fs, total=%.2fs",
+        len(results),
+        n_attn,
+        n_logprob,
+        t_fwd_sum,
+        t_postprocess_sum,
+        time.perf_counter() - t_attn_total,
+    )
+    return results
+
+
+def attach_attention_maps(
+    model: Any,
+    prompt_token_ids: List[List[int]],
+    results: List[BatchResult],
+) -> List[BatchResult]:
+    """Public wrapper for teacher-forced log-prob and attention collection."""
+    return _attach_attention_maps(model, prompt_token_ids, results)

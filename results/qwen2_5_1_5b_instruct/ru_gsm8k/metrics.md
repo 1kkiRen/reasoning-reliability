@@ -1,6 +1,6 @@
 | Model                      | Dataset  | QualityMetric | N    | Estimator                  | Accuracy | MeanQuality | AUROC  | ECE    | PRR    | PRR_norm |
 | -------------------------- | -------- | ------------- | ---- | -------------------------- | -------- | ----------- | ------ | ------ | ------ | -------- |
-| Qwen/Qwen2.5-1.5B-Instruct | ru_gsm8k | f1            | 1319 | Perplexity                 | 0.0288   | 0.0288      | 0.5797 | 0.6202 | 0.0310 | 0.0195   |
-| Qwen/Qwen2.5-1.5B-Instruct | ru_gsm8k | f1            | 1319 | MaximumSequenceProbability | 0.0288   | 0.0288      | 0.7899 | 0.7400 | 0.0557 | 0.2626   |
-| Qwen/Qwen2.5-1.5B-Instruct | ru_gsm8k | f1            | 1319 | AttentionScore (layer=0)   | 0.0288   | 0.0288      | 0.8221 | 0.6598 | 0.0673 | 0.3769   |
-| Qwen/Qwen2.5-1.5B-Instruct | ru_gsm8k | f1            | 1319 | PTrue(final_answer)        | 0.0288   | 0.0288      | 0.9355 | 0.3396 | 0.0884 | 0.5843   |
+| Qwen/Qwen2.5-1.5B-Instruct | ru_gsm8k | f1            | 1319 | Perplexity                 | 0.0197   | 0.0201      | 0.5281 | 0.5846 | 0.0226 | 0.0329   |
+| Qwen/Qwen2.5-1.5B-Instruct | ru_gsm8k | f1            | 1319 | MaximumSequenceProbability | 0.0197   | 0.0201      | 0.6618 | 0.7507 | 0.0338 | 0.1757   |
+| Qwen/Qwen2.5-1.5B-Instruct | ru_gsm8k | f1            | 1319 | AttentionScore (layer=0)   | 0.0197   | 0.0201      | 0.7081 | 0.6361 | 0.0350 | 0.1918   |
+| Qwen/Qwen2.5-1.5B-Instruct | ru_gsm8k | f1            | 1319 | PTrue(final_answer)        | 0.0197   | 0.0201      | 0.9624 | 0.3561 | 0.0649 | 0.5737   |

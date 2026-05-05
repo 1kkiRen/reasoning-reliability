@@ -1,6 +1,6 @@
 | Model                       | Dataset | QualityMetric | N   | Estimator                  | Accuracy | MeanQuality | AUROC  | ECE    | PRR    | PRR_norm |
 | --------------------------- | ------- | ------------- | --- | -------------------------- | -------- | ----------- | ------ | ------ | ------ | -------- |
-| mistralai/Mathstral-7B-v0.1 | math500 | f1            | 500 | Perplexity                 | 0.4260   | 0.5849      | 0.5724 | 0.1032 | 0.5834 | -0.0017  |
-| mistralai/Mathstral-7B-v0.1 | math500 | f1            | 500 | MaximumSequenceProbability | 0.4260   | 0.5849      | 0.7312 | 0.2204 | 0.7474 | 0.5289   |
-| mistralai/Mathstral-7B-v0.1 | math500 | f1            | 500 | AttentionScore (layer=0)   | 0.4260   | 0.5849      | 0.6816 | 0.2359 | 0.7129 | 0.4175   |
-| mistralai/Mathstral-7B-v0.1 | math500 | f1            | 500 | PTrue(final_answer)        | 0.4260   | 0.5849      | 0.4354 | 0.1953 | 0.5417 | -0.1366  |
+| mistralai/Mathstral-7B-v0.1 | math500 | f1            | 500 | Perplexity                 | 0.4220   | 0.5922      | 0.5566 | 0.1211 | 0.5810 | -0.0331  |
+| mistralai/Mathstral-7B-v0.1 | math500 | f1            | 500 | MaximumSequenceProbability | 0.4220   | 0.5922      | 0.7253 | 0.1882 | 0.7445 | 0.5029   |
+| mistralai/Mathstral-7B-v0.1 | math500 | f1            | 500 | AttentionScore (layer=0)   | 0.4220   | 0.5922      | 0.6762 | 0.2318 | 0.7155 | 0.4079   |
+| mistralai/Mathstral-7B-v0.1 | math500 | f1            | 500 | PTrue(final_answer)        | 0.4220   | 0.5922      | 0.4351 | 0.1895 | 0.5428 | -0.1583  |
