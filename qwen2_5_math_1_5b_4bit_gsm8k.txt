@@ -1,3 +1,0 @@
-| Model                           | Dataset | Quality   | N    | Accuracy | MeanQuality | AUROC  | ECE_AttentionScore | ECE_Perplexity | PRR    | PRR_norm |
-| ------------------------------- | ------- | --------- | ---- | -------- | ----------- | ------ | ------------------ | -------------- | ------ | -------- |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | bertscore | 1319 | 0.2532   | 0.9004      | 0.5029 | 0.4281             | 0.2282         | 0.8963 | -0.0422  |

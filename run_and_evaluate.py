@@ -1,7 +1,7 @@
 import argparse
 import copy
+import json
 import math
-import random
 import sys
 import time
 from pathlib import Path
@@ -27,9 +27,11 @@ from src.config_loader import (
     load_prompt_config,
     load_runtime_config,
 )
+from src.dataset_selection import apply_dataset_selection
 from src.formatting import fmt, render_latex, render_markdown
 from src.generation import generate_batch, resolve_dtype
 from src.metrics import MetricContext, get_metrics
+from src.reproducibility import DEFAULT_SEED, configure_reproducibility, resolve_seed
 from src.ue_estimators import (
     P_TRUE_DEFAULT,
     P_TRUE_FINAL,
@@ -103,6 +105,24 @@ def _save_ue_scores_parquet(path: Path, rows: List[Dict[str, Any]]) -> None:
     table = pa.Table.from_pylist(rows)
     pq.write_table(table, str(path), compression="zstd")
     print(f"Saved UE scores parquet: {path}", file=sys.stderr)
+
+
+def _selection_manifest_path(
+    args: argparse.Namespace,
+    model_config_name: str,
+    dataset_name: str,
+) -> Path:
+    if args.output:
+        out = Path(args.output)
+        return out.with_name(f"{out.stem}_selection.json")
+    ue_scores_path = _default_ue_scores_output(args, model_config_name, dataset_name)
+    return ue_scores_path.with_name(f"{ue_scores_path.stem}_selection.json")
+
+
+def _save_selection_manifest(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Saved dataset selection manifest: {path}", file=sys.stderr)
 
 
 def _append_ue_rows(
@@ -193,7 +213,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--do-sample", action="store_true", default=None, help="Force sampling.")
     p.add_argument("--temperature", type=float, default=None, help="Sampling temperature.")
     p.add_argument("--top-p", type=float, default=None, help="Top-p nucleus sampling.")
-    p.add_argument("--seed", type=int, default=42, help="Random seed.")
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed; defaults to the runtime config seed.",
+    )
 
     # -- настройки оценки --
     p.add_argument(
@@ -264,15 +289,6 @@ def main() -> None:
     args = parse_args()
 
     # -- воспроизводимость --
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
-    if hasattr(torch.backends, "cudnn"):
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-    print(f"Seed set to {args.seed}.", file=sys.stderr)
 
     # -- загрузка конфигураций --
     ds_cfg, ds_model_overrides = load_dataset_config(args.dataset)
@@ -281,6 +297,9 @@ def main() -> None:
     runtime_cfg = load_runtime_config(args.runtime_config)
 
     model_cfg.update(ds_model_overrides)
+    seed = resolve_seed(args.seed, runtime_cfg.get("seed"), default=DEFAULT_SEED)
+    configure_reproducibility(seed)
+    print(f"Seed set to {seed}. deterministic_algorithms=True", file=sys.stderr)
 
     # -- определение итоговых значений --
     model_name = args.model if args.model else model_cfg["name"]
@@ -338,10 +357,13 @@ def main() -> None:
         config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
         config.sliding_window = None
         load_kwargs["config"] = config
-        load_kwargs["attn_implementation"] = "eager"
-        if load_kwargs["torch_dtype"] == torch.float16:
+        if bool(model_cfg.get("enforce_eager", False)):
+            load_kwargs["attn_implementation"] = "eager"
+        if bool(model_cfg.get("enforce_eager", False)) and load_kwargs["torch_dtype"] == torch.float16:
             print("NOTE: Switching to bfloat16 for reliable attention collection.", file=sys.stderr)
             load_kwargs["torch_dtype"] = torch.bfloat16
+        if not bool(model_cfg.get("enforce_eager", False)):
+            print("Using the model default attention backend for generation.", file=sys.stderr)
 
     model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
     model.eval()
@@ -351,10 +373,18 @@ def main() -> None:
     # -- загрузка датасета --
     t_ds_start = time.perf_counter()
     ds = load_dataset(ds_cfg["hf_path"], ds_cfg.get("hf_config"), split=ds_cfg["split"])
-    if limit:
-        ds = ds.select(range(min(limit, len(ds))))
+    ds, source_indices, dataset_selection = apply_dataset_selection(
+        ds,
+        ds_cfg,
+        runtime_limit=limit,
+        seed=seed,
+    )
     print(f"[TIMER] Dataset loading: {time.perf_counter() - t_ds_start:.2f}s", file=sys.stderr)
-    print(f"Dataset {args.dataset}: {len(ds)} examples.", file=sys.stderr)
+    print(
+        f"Dataset {args.dataset}: {len(ds)}/{dataset_selection['original_size']} examples "
+        f"(selection={dataset_selection['type']}, seed={seed}).",
+        file=sys.stderr,
+    )
 
     # -- настройка токенизатора --
     if tokenizer.pad_token_id is None:
@@ -640,6 +670,21 @@ def main() -> None:
 
     ue_scores_path = _default_ue_scores_output(args, args.model_config, args.dataset)
     _save_ue_scores_parquet(ue_scores_path, ue_score_rows)
+
+    selection_manifest = {
+        "version": 1,
+        "metadata": {
+            "model_name": model_name,
+            "dataset": args.dataset,
+            "seed": seed,
+            "dataset_selection": dataset_selection,
+        },
+        "source_indices": source_indices,
+    }
+    _save_selection_manifest(
+        _selection_manifest_path(args, args.model_config, args.dataset),
+        selection_manifest,
+    )
 
     if args.output:
         Path(args.output).write_text(table + "\n")

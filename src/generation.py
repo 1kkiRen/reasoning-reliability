@@ -18,6 +18,139 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 logger = logging.getLogger(__name__)
 
 
+def _is_oom(exc: BaseException) -> bool:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def _model_input_device(model: Any) -> torch.device:
+    try:
+        embeddings = model.get_input_embeddings()
+        if embeddings is not None:
+            return embeddings.weight.device
+    except Exception:
+        pass
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _nested_getattr(obj: Any, names: Tuple[str, ...]) -> Any:
+    for name in names:
+        obj = getattr(obj, name)
+    return obj
+
+
+def _decoder_layers(model: Any) -> Any:
+    for path in (
+        ("model", "layers"),
+        ("model", "decoder", "layers"),
+        ("transformer", "h"),
+        ("gpt_neox", "layers"),
+    ):
+        try:
+            layers = _nested_getattr(model, path)
+            if len(layers) > 0:
+                return layers
+        except Exception:
+            continue
+    raise AttributeError("Could not locate decoder layers for attention hooks.")
+
+
+def _is_attention_tensor(value: Any, total_len: int) -> bool:
+    if not torch.is_tensor(value) or not value.is_floating_point():
+        return False
+    if value.ndim == 3:
+        return value.shape[0] > 1 and value.shape[-1] == total_len and value.shape[-2] == total_len
+    if value.ndim == 4:
+        return value.shape[1] > 1 and value.shape[-1] == total_len and value.shape[-2] == total_len
+    return False
+
+
+def _strip_attention_tensors(
+    value: Any,
+    total_len: int,
+    capture: bool,
+) -> Tuple[Any, Optional[torch.Tensor]]:
+    if _is_attention_tensor(value, total_len):
+        return None, value if capture else None
+
+    captured: Optional[torch.Tensor] = None
+    if isinstance(value, tuple):
+        stripped = []
+        for item in value:
+            new_item, item_capture = _strip_attention_tensors(item, total_len, capture)
+            if captured is None and item_capture is not None:
+                captured = item_capture
+            stripped.append(new_item)
+        return tuple(stripped), captured
+
+    if isinstance(value, list):
+        stripped = []
+        for item in value:
+            new_item, item_capture = _strip_attention_tensors(item, total_len, capture)
+            if captured is None and item_capture is not None:
+                captured = item_capture
+            stripped.append(new_item)
+        return stripped, captured
+
+    return value, None
+
+
+def _attention_diag(
+    attn: torch.Tensor,
+    prompt_len: int,
+    gen_len: int,
+    total_len: int,
+) -> Optional[torch.Tensor]:
+    if attn.ndim == 4:
+        attn = attn[0]
+    if attn.ndim != 3:
+        return None
+    if attn.shape[-2] != total_len or attn.shape[-1] != total_len:
+        return None
+    gen_block = attn[:, prompt_len : prompt_len + gen_len, prompt_len : prompt_len + gen_len]
+    if gen_block.shape[-2] != gen_len or gen_block.shape[-1] != gen_len:
+        return None
+    return torch.diagonal(gen_block, dim1=-2, dim2=-1).detach().to(torch.float32).cpu()
+
+
+def _generated_log_probs(
+    logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    prompt_len: int,
+    gen_len: int,
+    chunk_size: int = 128,
+) -> List[float]:
+    if gen_len <= 0:
+        return []
+    if prompt_len <= 0:
+        return [-30.0] * gen_len
+
+    ids = input_ids[0] if input_ids.ndim == 2 else input_ids
+    out: List[float] = []
+    start_pos = prompt_len - 1
+
+    for start in range(0, gen_len, chunk_size):
+        end = min(start + chunk_size, gen_len)
+        pos_start = start_pos + start
+        pos_end = start_pos + end
+        chunk_logits = logits[0, pos_start:pos_end].to(torch.float32)
+        target_ids = ids[prompt_len + start : prompt_len + end].to(chunk_logits.device)
+        valid = (target_ids >= 0) & (target_ids < chunk_logits.shape[-1])
+
+        logsumexp = torch.logsumexp(chunk_logits, dim=-1)
+        safe_targets = target_ids.clamp(0, chunk_logits.shape[-1] - 1)
+        token_logits = chunk_logits.gather(1, safe_targets.unsqueeze(1)).squeeze(1)
+        values = token_logits - logsumexp
+        values = torch.where(valid, values, torch.full_like(values, -30.0))
+        out.extend(float(v) for v in values.detach().cpu().tolist())
+
+    return out
+
+
 # -- вспомогательная функция для dtype --------------------------------------
 
 def resolve_dtype(value: Optional[str]) -> torch.dtype:
@@ -137,6 +270,7 @@ def generate_batch(
     logger.info("TIMER tokenization + to(device): %.3fs", time.perf_counter() - t0)
 
     t0 = time.perf_counter()
+    collect_scores = not collect_attention
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
@@ -145,18 +279,23 @@ def generate_batch(
             temperature=temperature if do_sample else 1.0,
             top_p=top_p if do_sample else 1.0,
             return_dict_in_generate=True,
-            output_scores=True,
+            output_scores=collect_scores,
         )
     logger.info("TIMER model.generate: %.3fs", time.perf_counter() - t0)
 
     t0 = time.perf_counter()
-    scores = outputs.scores or []
+    scores = (getattr(outputs, "scores", None) or []) if collect_scores else []
     pad_id = tokenizer.pad_token_id
     results: List[BatchResult] = []
+    prompt_token_ids: List[List[int]] = []
 
     for i in range(len(prompts)):
         input_len = inputs["input_ids"].shape[1]
         gen_ids = outputs.sequences[i][input_len:]
+        prompt_ids = inputs["input_ids"][i]
+        if "attention_mask" in inputs:
+            prompt_ids = prompt_ids[inputs["attention_mask"][i].bool()]
+        prompt_token_ids.append(prompt_ids.detach().cpu().tolist())
 
         gen_list = gen_ids.tolist()
         while gen_list and gen_list[-1] == pad_id:
@@ -165,17 +304,18 @@ def generate_batch(
         generated_text = tokenizer.decode(gen_list, skip_special_tokens=True)
 
         log_probs: List[float] = []
-        for step_idx, token_id in enumerate(gen_list):
-            if step_idx < len(scores):
-                logits = scores[step_idx][i].to(torch.float32)
-                log_softmax = logits - torch.logsumexp(logits, dim=0)
-                if 0 <= token_id < logits.numel():
-                    lp = float(log_softmax[token_id].item())
+        if collect_scores:
+            for step_idx, token_id in enumerate(gen_list):
+                if step_idx < len(scores):
+                    logits = scores[step_idx][i].to(torch.float32)
+                    log_softmax = logits - torch.logsumexp(logits, dim=0)
+                    if 0 <= token_id < logits.numel():
+                        lp = float(log_softmax[token_id].item())
+                    else:
+                        lp = -30.0
                 else:
                     lp = -30.0
-            else:
-                lp = -30.0
-            log_probs.append(lp)
+                log_probs.append(lp)
 
         br = BatchResult(
             text=generated_text,
@@ -189,9 +329,11 @@ def generate_batch(
     if collect_attention:
         # Перед циклом сбора attention даём CUDA-аллокатору шанс вернуть память
         # после model.generate с большим батчем.
-        torch.cuda.empty_cache()
+        del outputs, inputs
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         t0 = time.perf_counter()
-        results = _attach_attention_maps(model, tokenizer, prompts, results)
+        results = _attach_attention_maps(model, prompt_token_ids, results)
         logger.info("TIMER attention collection: %.3fs", time.perf_counter() - t0)
 
     return results
@@ -199,7 +341,7 @@ def generate_batch(
 
 # -- сбор внимания \(внутренний метод\) -------------------------------------
 
-def _attach_attention_maps(
+def _attach_attention_maps_legacy(
     model: Any,
     tokenizer: Any,
     prompts: List[str],
@@ -257,6 +399,7 @@ def _attach_attention_maps(
         num_layers = model.config.num_hidden_layers
         target_layer = num_layers // 2
         captured: list = []
+        fallback_attn: Optional[torch.Tensor] = None
 
         def _hook(module: Any, inp: Any, out: Any) -> None:  # noqa: ANN401
             # Qwen2DecoderLayer возвращает (hidden_states, self_attn_weights)
@@ -274,14 +417,26 @@ def _attach_attention_maps(
                 # use_cache=False: не создаём KV-кэш (экономия памяти).
                 # output_attentions=True: слой вычисляет веса внимания;
                 # hook хватает только средний слой и сразу переносит его на CPU.
-                model(**enc_full, output_attentions=True, use_cache=False)
+                model_outputs = model(**enc_full, output_attentions=True, use_cache=False)
+                attentions = getattr(model_outputs, "attentions", None)
+                if attentions is not None and target_layer < len(attentions):
+                    layer_attn = attentions[target_layer]
+                    if layer_attn is not None:
+                        fallback_attn = layer_attn.detach().cpu().float()
         finally:
             handle.remove()
         t_fwd_sum += time.perf_counter() - t_fwd
 
+        if not captured and fallback_attn is not None:
+            captured.append(fallback_attn)
+            logging.debug(
+                "Hook не захватил attention для примера %d — используем fallback из outputs.attentions для слоя %d.",
+                idx, target_layer,
+            )
+
         if not captured:
             logging.warning(
-                "Hook не захватил attention для примера %d —слой %d. Пропускаем.",
+                "Hook и fallback не захватили attention для примера %d — слой %d. Пропускаем.",
                 idx, target_layer,
             )
             br.attention = None

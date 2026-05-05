@@ -11,13 +11,13 @@ import numpy as np
 
 import src.polygraph_setup
 
+from src.attention_score_compat import AttentionScore
 from .base import MetricContext, MetricModule
 
 logger = logging.getLogger(__name__)
 
 # Отложенный импорт — может быть недоступен в некоторых окружениях.
 try:
-    from lm_polygraph.estimators.attention_score import AttentionScore
     from lm_polygraph.ue_metrics.ece import ECE
     _AVAILABLE = True
 except Exception:

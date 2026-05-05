@@ -4,5 +4,7 @@ split: "train"
 question_col: "instruction"
 input_col: "input"
 answer_col: "output"
+gold_col: "output"
+gold_parser: "identity"
 model:
   max_tokens: 2048

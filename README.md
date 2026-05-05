@@ -1,20 +1,22 @@
-﻿# Reasoning Reliability for Math LLMs
+# Reasoning Reliability for Math LLMs
 
-Evaluation pipeline for uncertainty estimation (UE) reliability on math reasoning datasets.
+Пайплайн для оценки надёжности uncertainty estimation (UE) на математических датасетах.
 
-The project runs models on datasets like **GSM8K** and **MATH500**, extracts final answers, computes quality, and evaluates whether UE estimators identify unreliable generations.
+Проект запускает модели на GSM8K, MATH500, OmniMath, Putnam-AXIOM и русскоязычных вариантах, извлекает финальные ответы, считает качество и проверяет, насколько UE-оценщики помогают находить ненадёжные генерации.
 
-## What This Repo Does
+## Что Делает Репозиторий
 
-| Stage | Script | Output |
+| Этап | Скрипт | Выход |
 |---|---|---|
-| Generation only | `generate.py` | `generations.json` (+ optional `.attn.npz`) |
-| Evaluation only | `evaluate.py` | metrics table + `ue_scores.parquet` |
-| One-shot pipeline | `run_and_evaluate.py` | table + `ue_scores.parquet` |
+| Генерация | `generate.py` | `generations.json`, `.attn.npz`, `.log` |
+| Оценка сохранённых генераций | `evaluate.py` | таблица метрик, `ue_scores.parquet` |
+| Монолитный запуск | `run_and_evaluate.py` | таблица метрик, `ue_scores.parquet` |
 
-## Repository Layout
+Основной рекомендуемый режим: сначала `generate.py`, затем `evaluate.py`. Так генерации можно переоценивать разными метриками без повторного инференса.
 
-| Path | Purpose |
+## Структура
+
+| Путь | Назначение |
 |---|---|
 | `configs/` | YAML-конфиги датасетов, моделей, промптов и runtime |
 | `src/generation.py` | Генерация, сбор token log-probs, компактных attention-диагоналей |
@@ -76,11 +78,15 @@ CUDA_VISIBLE_DEVICES=0,1 python generate.py \
 2. Выберите **Reopen in Container**.
 3. Запускайте команды из терминала контейнера.
 
-The devcontainer installs dependencies from `.devcontainer/requirements-dev.txt`.
+1. Откройте репозиторий в VS Code.
+2. Выберите **Reopen in Container**.
+3. Запускайте команды из терминала контейнера.
 
-## Typical Commands
+Devcontainer устанавливает зависимости из `.devcontainer/requirements-dev.txt` и `lm-polygraph/requirements.txt`. В Dockerfile отдельно закреплён `torch==2.9.1` под CUDA 13, поэтому requirements lm-polygraph устанавливаются без `--ignore-installed`, чтобы не заменить CUDA wheel.
 
-### 1) Generate
+## Типовой Запуск
+
+### 1. Генерация
 
 ```bash
 python generate.py \
@@ -89,7 +95,9 @@ python generate.py \
   --output results/qwen2_5_math_1_5b/gsm8k/generations.json
 ```
 
-### 2) Evaluate saved generations
+`generate.py` всегда вызывает `generate_batch(..., collect_attention=True)`. Помимо текста и log-probs сохраняются token ids и `.attn.npz` с компактными attention-диагоналями для AttentionScore, если модель/attention backend их вернули. Сид берётся из `--seed` или runtime-конфига и записывается в metadata выходного JSON.
+
+### 2. Оценка
 
 ```bash
 python evaluate.py \
@@ -101,7 +109,9 @@ python evaluate.py \
   --output results/qwen2_5_math_1_5b/gsm8k/metrics.md
 ```
 
-### 3) One-shot run (generate + evaluate)
+`evaluate.py` автоматически считает доступные оценщики: `perplexity`, `maxprob`, `attention_score` при наличии `.attn.npz`, и `p_true`, если указан `--model` или `--model-config`.
+
+### 3. Монолитный запуск
 
 ```bash
 python run_and_evaluate.py \
@@ -110,40 +120,51 @@ python run_and_evaluate.py \
   --ue-estimators perplexity,maxprob,attention_score,p_true \
   --p-true-source both \
   --p-true-batch-size 1 \
+  --collect-attention \
   --output results/qwen2_5_math_1_5b/gsm8k/metrics.md
 ```
 
-## UE Estimators Used
+`run_and_evaluate.py` оставлен для сценариев, где нужно сгенерировать и оценить всё в одном процессе. Для воспроизводимых экспериментов удобнее разделённый режим `generate.py` + `evaluate.py`.
 
-| Estimator | Requires model at eval time | Notes |
+## UE-Оценщики
+
+| Оценщик | Нужна модель во время `evaluate.py` | Данные |
 |---|---|---|
-| `perplexity` | No | From saved token log-likelihoods |
-| `maxprob` | No | Maximum sequence probability |
-| `attention_score` | No (if attention saved) | Needs attention maps from generation |
-| `p_true` | Yes | Uses PromptCalculator with configurable source |
+| `perplexity` | Нет | `greedy_log_likelihoods` из JSON |
+| `maxprob` | Нет | `greedy_log_likelihoods` из JSON |
+| `attention_score` | Нет | `.attn.npz` рядом с JSON |
+| `p_true` | Да | Загружает whitebox-модель и использует `PromptCalculator` |
 
-`P(True)` source modes:
-- `final`: score from extracted final answer
-- `full`: score from full generated solution
-- `both`: evaluate both and report as separate estimators
+Режимы `P(True)`:
 
-## Quality Metrics
+- `final` — оценивать извлечённый финальный ответ;
+- `full` — оценивать полный сгенерированный текст;
+- `both` — посчитать оба варианта отдельными строками.
 
-- `accuracy` (exact final-answer match)
-- `bertscore` (semantic similarity; can be softer than exact math correctness)
-- `f1` (token-overlap F1 on extracted final answers; includes explicit empty-answer handling)
+## AttentionScore
 
-## Saved Artifacts
+`generate.py` сохраняет только generated-token диагональ выбранного attention-блока: `(1, heads, gen_len)`. Этого достаточно для вычисления `AttentionScore`, потому что формула использует только диагональные элементы. Сбор attention выполняется отдельным teacher-forced forward pass по фактическим token ids `prompt_ids + generated_token_ids`, а не по повторно токенизированной строке.
 
-| File | Meaning |
+## Метрики Качества
+
+- `accuracy` — строгий exact match финального ответа;
+- `bertscore` — семантическая близость;
+- `f1` — token-overlap F1 по извлечённым финальным ответам, включая явную обработку пустых ответов.
+
+## Артефакты
+
+| Файл | Содержимое |
 |---|---|
-| `generations.json` | preds, golds, raw_texts, log-likelihoods, prompts, metadata |
-| `*.attn.npz` | attention arrays (if collected) |
-| `metrics.md` / stdout | aggregate metrics table |
-| `ue_scores.parquet` | per-sample UE values with metadata and `used_in_metrics` flag |
+| `generations.json` | `preds`, `golds`, `raw_texts`, `log_likelihoods`, `all_prompts`, `all_greedy_tokens`, metadata (`seed`, `deterministic_algorithms`, `attention_format`) |
+| `generations.attn.npz` | Компактные attention-диагонали по валидным примерам, `_index`, `_total`, `_format` |
+| `generations.log` | DEBUG-лог генерации |
+| `metrics.md` или stdout | Итоговая таблица метрик |
+| `ue_scores.parquet` | Per-sample UE scores, `is_finite`, `used_in_metrics`, metadata |
 
-## Notes
+## Замечания
 
-- `P(True)` uses tokenizer-level scoring for the token "True" and requires tokenizer compatibility.
-- Non-finite `P(True)` values (NaN/Inf) are excluded from metric aggregation, logged, and preserved in `ue_scores.parquet`.
-- Default `--p-true-batch-size` is `1` (safe VRAM default).
+- `P(True)` требует, чтобы строка `"True"` токенизировалась в один ожидаемый токен для выбранной модели.
+- Невалидные значения `P(True)` (`NaN`/`Inf`) исключаются из агрегированных метрик, но сохраняются в `ue_scores.parquet`.
+- Безопасное значение `--p-true-batch-size` по умолчанию: `1`.
+- Если `.attn.npz` отсутствует или пустой, `attention_score` пропускается.
+- `evaluate.py` по умолчанию использует `seed` из metadata файла генераций; `--seed` позволяет переопределить его для детерминированной оценки и `P(True)`.

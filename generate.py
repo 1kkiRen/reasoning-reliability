@@ -1,7 +1,7 @@
 """
 Генерация ответов с сохранением всех метаданных для последующей оценки.
 
-Сид фиксирован на 42.
+Сид берётся из CLI/runtime-конфига.
 Всегда собирает карты внимания (нужны для эстиматора AttentionScore).
 
 Пример использования:
@@ -485,16 +485,22 @@ def save_generations(
     all_prompts: List[str],
     all_greedy_tokens: List[Optional[List[int]]],
     all_attention: List[Optional[np.ndarray]],
+    seed: int,
+    source_indices: List[int],
+    dataset_selection: Dict[str, Any],
 ) -> None:
     """Сохраняет данные генерации в JSON (+ .attn.npz для карт внимания)."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
 
     payload: Dict[str, Any] = {
-        "version": 1,
+        "version": 2,
         "metadata": {
             "model_name": model_name,
             "dataset": dataset,
-            "seed": SEED,
+            "seed": seed,
+            "deterministic_algorithms": True,
+            "attention_format": "diag_generated_block",
+            "dataset_selection": dataset_selection,
         },
         "preds": preds,
         "golds": golds,
@@ -502,6 +508,7 @@ def save_generations(
         "log_likelihoods": log_likelihoods,
         "all_prompts": all_prompts,
         "all_greedy_tokens": all_greedy_tokens,
+        "source_indices": source_indices,
     }
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -538,12 +545,13 @@ def parse_args() -> argparse.Namespace:
     available_datasets = list_configs("dataset")
     available_models = list_configs("model")
     available_prompts = list_configs("prompt")
+    available_runtimes = list_configs("runtime")
 
     p = argparse.ArgumentParser(
         description=(
             "Генерирует ответы модели и сохраняет все метаданные "
             "(preds, golds, log_likelihoods, attention) для последующей оценки. "
-            f"Сид фиксирован на {SEED}."
+            "Сид берётся из --seed или runtime-конфига."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -555,6 +563,8 @@ def parse_args() -> argparse.Namespace:
                    help="Конфиг модели (configs/model/).")
     p.add_argument("--prompt-config", default="qwen_math", choices=available_prompts,
                    help="Конфиг промпта (configs/prompt/).")
+    p.add_argument("--runtime-config", default="default", choices=available_runtimes,
+                   help="Конфиг runtime (configs/runtime/).")
 
     # -- переопределения --
     p.add_argument("--model", default=None, help="Путь / HF-имя модели (переопределяет конфиг).")
@@ -633,22 +643,11 @@ def main() -> None:
     logging.root.addHandler(file_handler)
     logging.info("Лог записывается в %s", log_file)
 
-    # -- фиксируем сид --
-    random.seed(SEED)
-    np.random.seed(SEED)
-    torch.manual_seed(SEED)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(SEED)
-    if hasattr(torch.backends, "cudnn"):
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-    logging.info("Сид зафиксирован: %d.", SEED)
-
     # -- конфиги --
     ds_cfg, ds_model_overrides = load_dataset_config(args.dataset)
     model_cfg = load_model_config(args.model_config)
     prompt_cfg = load_prompt_config(args.prompt_config)
-    runtime_cfg = load_runtime_config("default")
+    runtime_cfg = load_runtime_config(args.runtime_config)
     model_cfg.update(ds_model_overrides)
 
     seed = resolve_seed(args.seed, runtime_cfg.get("seed"), default=DEFAULT_SEED)
@@ -837,6 +836,9 @@ def main() -> None:
         all_prompts=all_prompts,
         all_greedy_tokens=all_greedy_tokens,
         all_attention=all_attention,
+        seed=seed,
+        source_indices=source_indices,
+        dataset_selection=dataset_selection,
     )
 
 

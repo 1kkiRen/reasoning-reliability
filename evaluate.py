@@ -53,6 +53,7 @@ from src.config_loader import list_configs, load_model_config
 from src.formatting import fmt, render_latex, render_markdown
 from src.generation import resolve_dtype
 from src.metrics import MetricContext, get_metrics
+from src.reproducibility import DEFAULT_SEED, configure_reproducibility, resolve_seed
 from src.ue_estimators import (
     P_TRUE_DEFAULT,
     P_TRUE_FINAL,
@@ -193,6 +194,20 @@ def load_generations(path: str) -> Dict[str, Any]:
     print(f"[LOAD] Модель: {meta.get('model_name', '?')}, "
           f"датасет: {meta.get('dataset', '?')}, "
           f"seed: {meta.get('seed', '?')}", file=sys.stderr)
+    dataset_selection = meta.get("dataset_selection") or {}
+    source_indices = data.get("source_indices")
+    if source_indices is not None:
+        print(
+            "[LOAD] Dataset selection: "
+            f"{len(source_indices)}/{dataset_selection.get('original_size', '?')} samples, "
+            f"type={dataset_selection.get('type', '?')}, "
+            f"seed={dataset_selection.get('seed', '?')}",
+            file=sys.stderr,
+        )
+        if len(source_indices) != n:
+            raise ValueError(
+                f"source_indices length mismatch: expected {n}, got {len(source_indices)}"
+            )
 
     attn_path = _attn_path(path)
     if attn_path.exists():
@@ -202,8 +217,19 @@ def load_generations(path: str) -> Dict[str, Any]:
         all_attention: List[Optional[np.ndarray]] = [
             npz[str(i)] if i in index else None for i in range(total)
         ]
+        attention_format = meta.get("attention_format")
+        if "_format" in npz.files:
+            fmt = npz["_format"]
+            if getattr(fmt, "size", 0) > 0:
+                attention_format = str(fmt.reshape(-1)[0])
         print(f"[LOAD] Карты внимания загружены из {attn_path} "
               f"({len(index)}/{total} непустых)", file=sys.stderr)
+        if attention_format not in {None, "diag_generated_block"}:
+            print(
+                "[WARN] Attention artifact format is unexpected. "
+                "regenerate with the current generate.py.",
+                file=sys.stderr,
+            )
     else:
         all_attention = [None] * n
         print(f"[LOAD] Файл .attn.npz не найден -> AttentionScore недоступен.", file=sys.stderr)
@@ -311,6 +337,13 @@ def parse_args() -> argparse.Namespace:
         help="Путь для parquet с покомпонентными UE-оценками (по умолчанию рядом с generations).",
     )
 
+    p.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Seed for deterministic evaluation/P(True); defaults to the generations metadata seed.",
+    )
+
     return p.parse_args()
 
 
@@ -321,6 +354,9 @@ def main() -> None:
 
     # -- загрузка генераций --
     gen_data = load_generations(args.generations)
+    seed = resolve_seed(args.seed, gen_data.get("metadata", {}).get("seed"), default=DEFAULT_SEED)
+    configure_reproducibility(seed)
+    print(f"[SEED] {seed}; deterministic_algorithms=True", file=sys.stderr)
 
     preds: List[str]                       = gen_data["preds"]
     golds: List[str]                       = gen_data["golds"]

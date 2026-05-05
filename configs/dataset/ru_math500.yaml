@@ -3,5 +3,7 @@ hf_path: "AvitoTech/ru_math500"
 split: "test"
 question_col: "problem"
 answer_col: "answer"
+gold_col: "answer"
+gold_parser: "identity"
 model:
   max_tokens: 2048

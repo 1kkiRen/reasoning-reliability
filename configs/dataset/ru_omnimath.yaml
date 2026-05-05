@@ -1,0 +1,12 @@
+name: ru_omnimath
+load_from_disk: true
+disk_path: data/translated/ru_omnimath
+split: test
+question_col: problem
+answer_col: answer
+solution_col: solution
+gold_col: answer
+gold_parser: identity
+source_dataset: omnimath
+model:
+  max_tokens: 2048

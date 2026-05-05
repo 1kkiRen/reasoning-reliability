@@ -4,5 +4,7 @@ hf_config: "main"
 split: "test"
 question_col: "question"
 answer_col: "answer"
+gold_col: "answer"
+gold_parser: "gsm8k_hash"
 model:
   max_tokens: 512
