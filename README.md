@@ -35,6 +35,7 @@
 - источник Hugging Face: `hf_path`, опционально `hf_config`, `split`;
 - колонки входа: `question_col`, опционально `input_col`;
 - извлечение эталонного ответа: `gold_col`, `gold_parser`;
+- выбор подмножества примеров: `selection`;
 - dataset-level overrides для модели, например `max_tokens`.
 
 Поддерживаемые `gold_parser`:
@@ -46,6 +47,8 @@
 Текущие конфиги включают `gsm8k`, `ru_gsm8k`, `math500`, `ru_math500`, `ru_alpaca`, `omnimath`, `putnam_axiom_v1`, `putnam_axiom_v2`.
 
 Для Putnam-AXIOM оба конфига используют split `full_eval`; `v1` берёт вопрос из `problem`, `v2` из `original_problem`, а gold answer извлекается из `solution` через `boxed`.
+
+Конфиг `omnimath` использует первые 1000 примеров split `test`. Конфиг `ru_omnimath` загружает локально сохранённый перевод тех же 1000 примеров.
 
 ## Перевод Датасетов На Русский
 

@@ -47,6 +47,28 @@ def test_random_subset_selection_is_deterministic_and_records_indices():
     assert meta_b["seed"] == 42
 
 
+def test_first_n_selection_takes_prefix_and_records_indices():
+    ds_cfg = {
+        "selection": {
+            "type": "first_n",
+            "size": 5,
+        }
+    }
+    dataset = FakeDataset(range(20))
+
+    selected, indices, meta = apply_dataset_selection(
+        dataset,
+        ds_cfg,
+        runtime_limit=None,
+        seed=42,
+    )
+
+    assert indices == [0, 1, 2, 3, 4]
+    assert selected.values == [0, 1, 2, 3, 4]
+    assert meta["selected_size"] == 5
+    assert meta["requested_size"] == 5
+
+
 def test_runtime_limit_is_applied_after_dataset_subset():
     ds_cfg = {
         "selection": {

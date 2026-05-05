@@ -29,6 +29,9 @@ def apply_dataset_selection(
                 selected_indices.sort()
         else:
             selected_indices = selected_indices[:subset_size]
+    elif selection_type == "first_n" and selection_size is not None:
+        requested_size = max(0, int(selection_size))
+        selected_indices = selected_indices[: min(requested_size, total_size)]
 
     if runtime_limit is not None:
         limit = max(0, int(runtime_limit))

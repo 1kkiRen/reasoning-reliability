@@ -286,6 +286,15 @@ if _src not in sys.path:
 
 Если `gold_parser: boxed`, но в тексте нет `\boxed{...}`, функция выбрасывает `ValueError`. Для gold-ответов это намеренно: конфиг или данные должны быть исправлены, а не молча оцениваться по пустой строке.
 
+Конфиги датасетов также могут задавать `selection`. Поддерживаются:
+
+1. `random_subset`
+   Выбирает `size` случайных индексов с сидом запуска. При `preserve_order: true` выбранные индексы сортируются по исходному порядку.
+2. `first_n`
+   Берёт первые `size` примеров в порядке датасета.
+
+`omnimath` использует `selection: {type: first_n, size: 1000}`.
+
 ---
 
 ## 6. Генерация текста (`src/generation.py`)
@@ -626,7 +635,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 #### Формат выходных файлов
 
-- **`<output>.json`** — preds, golds, raw_texts, log_likelihoods, all_prompts, all_greedy_tokens, metadata (`model_name`, `dataset`, `seed`, `deterministic_algorithms`, `attention_format`).
+- **`<output>.json`** — preds, golds, raw_texts, log_likelihoods, all_prompts, all_greedy_tokens, `source_indices`, metadata (`model_name`, `dataset`, `seed`, `deterministic_algorithms`, `attention_format`, `dataset_selection`).
 - **`<output>.attn.npz`** — компактные диагонали attention формы `(1, heads, gen_len)` (sparse: только для примеров с `attention != None`),
   ключи: строковые индексы, плюс `_index` (валидные индексы), `_total` (всего примеров) и `_format`.
 - **`<output>.log`** — полный DEBUG-лог генерации.
