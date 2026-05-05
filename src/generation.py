@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -551,6 +550,16 @@ def _attach_attention_maps(
         handles = []
 
         if layers is not None:
+            def make_pre_hook(layer_idx: int):
+                def _pre_hook(module: Any, args: Any, kwargs: Dict[str, Any]) -> Any:
+                    if layer_idx != target_layer:
+                        return None
+                    updated_kwargs = dict(kwargs)
+                    updated_kwargs["output_attentions"] = True
+                    return args, updated_kwargs
+
+                return _pre_hook
+
             def make_hook(layer_idx: int):
                 def _hook(module: Any, inp: Any, out: Any) -> Any:
                     nonlocal captured_diag
@@ -569,6 +578,9 @@ def _attach_attention_maps(
 
             for layer_idx, layer in enumerate(layers):
                 hook_module = getattr(layer, "self_attn", layer)
+                handles.append(
+                    hook_module.register_forward_pre_hook(make_pre_hook(layer_idx), with_kwargs=True)
+                )
                 handles.append(hook_module.register_forward_hook(make_hook(layer_idx)))
 
         t_fwd = time.perf_counter()
@@ -579,7 +591,7 @@ def _attach_attention_maps(
                     model_outputs = model(
                         input_ids=input_ids,
                         attention_mask=attention_mask,
-                        output_attentions=layers is not None,
+                        output_attentions=False,
                         use_cache=False,
                     )
             except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
@@ -670,3 +682,12 @@ def _attach_attention_maps(
         time.perf_counter() - t_attn_total,
     )
     return results
+
+
+def attach_attention_maps(
+    model: Any,
+    prompt_token_ids: List[List[int]],
+    results: List[BatchResult],
+) -> List[BatchResult]:
+    """Public wrapper for teacher-forced log-prob and attention collection."""
+    return _attach_attention_maps(model, prompt_token_ids, results)

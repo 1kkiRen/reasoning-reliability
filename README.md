@@ -47,7 +47,36 @@
 
 Для Putnam-AXIOM оба конфига используют split `full_eval`; `v1` берёт вопрос из `problem`, `v2` из `original_problem`, а gold answer извлекается из `solution` через `boxed`.
 
+## Перевод Датасетов На Русский
+
+Для OmniMath и Putnam-AXIOM добавлен локальный пайплайн перевода через vLLM:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/run_translate_datasets.sh \
+  --batch-size 4
+```
+
+По умолчанию переводятся `putnam_axiom_v1`, `putnam_axiom_v2` и `omnimath` моделью `Qwen/Qwen3.6-27B`. Скрипт сохраняет локальные `datasets.DatasetDict` артефакты в `data/translated/ru_*`, ведёт JSONL-кэш в `data/translated/.cache/` и создаёт/обновляет конфиги `ru_putnam_axiom_v1`, `ru_putnam_axiom_v2`, `ru_omnimath`.
+
+Качество перевода защищается несколькими правилами: LaTeX/формулы временно заменяются плейсхолдерами и восстанавливаются байт-в-байт, непрошедшие проверку поля ретраятся, а единично потерянные плейсхолдеры восстанавливаются по исходному порядку формул. Русские конфиги сохраняют те же `question_col`, `answer_col`, `solution_col`, `gold_col` и `gold_parser`, что и исходные датасеты; отличаются только источник загрузки (`load_from_disk`/`disk_path`) и имя конфига.
+
+После перевода русские датасеты запускаются как обычные конфиги:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python generate.py \
+  --dataset ru_omnimath \
+  --prompt-config ru_qwen_math \
+  --model-config qwen2_5_math_7b \
+  --output results/qwen2_5_math_7b/ru_omnimath/generations.json
+```
+
+Для пробного запуска используйте `--limit`, для перезаписи готового локального датасета — `--overwrite`, для возобновления — просто запустите команду повторно: уже переведённые поля берутся из кэша.
+
 ## Devcontainer
+
+1. Откройте репозиторий в VS Code.
+2. Выберите **Reopen in Container**.
+3. Запускайте команды из терминала контейнера.
 
 1. Откройте репозиторий в VS Code.
 2. Выберите **Reopen in Container**.

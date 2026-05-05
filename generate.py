@@ -16,19 +16,20 @@ from __future__ import annotations
 
 import os
 os.environ.setdefault("HF_HOME", "/workspace/.cache/huggingface")
+os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
 import argparse
 import gc
 import json
 import logging
+import multiprocessing as mp
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
-from datasets import load_dataset
 from tqdm import tqdm
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
@@ -40,8 +41,8 @@ from src.config_loader import (
     load_prompt_config,
     load_runtime_config,
 )
-from src.dataset_selection import apply_dataset_selection
-from src.generation import generate_batch, resolve_dtype
+from src.dataset_loading import load_configured_dataset
+from src.generation import BatchResult, attach_attention_maps, generate_batch, resolve_dtype
 from src.reproducibility import DEFAULT_SEED, configure_reproducibility, resolve_seed
 
 
@@ -50,6 +51,417 @@ def _is_oom(exc: BaseException) -> bool:
     if isinstance(exc, torch.cuda.OutOfMemoryError):
         return True
     return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+_BITSANDBYTES_8BIT_PREFILL_ROW_LIMIT = 60_000
+
+
+def _is_bnb_8bit_cuda_config_error(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return "invalid configuration argument" in message and "ops.cu" in message
+
+
+def _resolve_transformers_load_dtype(dtype: str, model_cfg: Dict[str, Any]) -> torch.dtype:
+    requested_dtype = resolve_dtype(dtype)
+    quantization = model_cfg.get("quantization")
+    if (
+        bool(model_cfg.get("enforce_eager", False))
+        and requested_dtype == torch.float16
+        and quantization != "8bit"
+    ):
+        return torch.bfloat16
+    return requested_dtype
+
+
+def _transformers_prefill_batch_size(
+    model_cfg: Dict[str, Any],
+    requested_batch_size: int,
+    max_prompt_tokens: int,
+) -> int:
+    requested_batch_size = max(1, int(requested_batch_size))
+    if model_cfg.get("quantization") != "8bit":
+        return requested_batch_size
+
+    row_limit = int(model_cfg.get("transformers_prefill_row_limit", _BITSANDBYTES_8BIT_PREFILL_ROW_LIMIT))
+    if row_limit <= 0:
+        return requested_batch_size
+
+    max_prompt_tokens = max(1, int(max_prompt_tokens))
+    return max(1, min(requested_batch_size, row_limit // max_prompt_tokens))
+
+
+def _format_prompts_for_generation(tokenizer: Any, prompts: List[str]) -> List[str]:
+    if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template is not None:
+        return [
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for prompt in prompts
+        ]
+    return prompts
+
+
+def _format_and_tokenize_prompts(
+    tokenizer: Any,
+    prompts: List[str],
+    chunk_size: int = 1024,
+) -> Tuple[List[str], List[List[int]]]:
+    formatted_prompts: List[str] = []
+    prompt_token_ids: List[List[int]] = []
+    for start in range(0, len(prompts), chunk_size):
+        chunk = prompts[start:start + chunk_size]
+        formatted = _format_prompts_for_generation(tokenizer, chunk)
+        formatted_prompts.extend(formatted)
+        encoded = tokenizer(formatted, padding=False, truncation=False)
+        prompt_token_ids.extend([list(ids) for ids in encoded["input_ids"]])
+    return formatted_prompts, prompt_token_ids
+
+
+def _prompt_token_lengths(tokenizer: Any, prompts: List[str], chunk_size: int = 1024) -> List[int]:
+    _, prompt_token_ids = _format_and_tokenize_prompts(tokenizer, prompts, chunk_size=chunk_size)
+    return [len(ids) for ids in prompt_token_ids]
+
+
+def _visible_gpu_count(default: int = 1) -> int:
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not visible:
+        return default
+    devices = [item.strip() for item in visible.split(",") if item.strip() and item.strip() != "-1"]
+    return max(len(devices), default)
+
+
+def _clean_generated_token_ids(token_ids: Any, tokenizer: Any) -> List[int]:
+    ids = [int(token_id) for token_id in (token_ids or [])]
+    trailing_special = {tokenizer.pad_token_id, tokenizer.eos_token_id}
+    trailing_special.discard(None)
+    while ids and ids[-1] in trailing_special:
+        ids.pop()
+    return ids
+
+
+def _vllm_quantization_kwargs(model_cfg: Dict[str, Any], dtype: str) -> Dict[str, Any]:
+    quantization = str(model_cfg.get("quantization") or "").lower()
+    if quantization == "4bit":
+        return {
+            "quantization": "bitsandbytes",
+            "load_format": "bitsandbytes",
+        }
+    if quantization == "8bit":
+        raise ValueError(
+            "vLLM decode for bitsandbytes 8-bit base HF checkpoints is disabled: "
+            "it would make generation and scoring use different model precisions. "
+            "Use --generation-backend transformers for honest 8-bit metrics."
+        )
+    return {}
+
+
+def _resolve_generation_backend(requested: str, model_cfg: Dict[str, Any]) -> str:
+    requested = (requested or "auto").lower()
+    quantization = str(model_cfg.get("quantization") or "").lower()
+    if requested == "auto":
+        if quantization == "8bit":
+            return "transformers"
+        return "vllm"
+    if requested == "vllm" and quantization == "8bit":
+        raise ValueError(
+            "--generation-backend vllm is not allowed for quantization=8bit because metrics would be hybrid. "
+            "Use --generation-backend auto/transformers for 8-bit models."
+        )
+    return requested
+
+
+def _load_transformers_model(model_name: str, model_cfg: Dict[str, Any], dtype: str, *, purpose: str) -> Any:
+    logging.info("Загрузка Transformers-модели для %s: %s ...", purpose, model_name)
+    t0 = time.perf_counter()
+    load_dtype = _resolve_transformers_load_dtype(dtype, model_cfg)
+    load_kwargs: Dict[str, Any] = dict(
+        trust_remote_code=True,
+        torch_dtype=load_dtype,
+        device_map="auto",
+    )
+
+    quantization = model_cfg.get("quantization")
+    if quantization == "4bit":
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=resolve_dtype(dtype),
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+        )
+        logging.info("Transformers %s quantization: 4-bit (NF4).", purpose)
+    elif quantization == "8bit":
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+        logging.info("Transformers %s quantization: 8-bit.", purpose)
+
+    attn_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
+    attn_config.sliding_window = None
+    load_kwargs["config"] = attn_config
+    if bool(model_cfg.get("enforce_eager", False)):
+        load_kwargs["attn_implementation"] = "eager"
+    if load_dtype == torch.bfloat16:
+        logging.info("Переключение на bfloat16 для надёжного сбора attention.")
+    elif quantization == "8bit" and bool(model_cfg.get("enforce_eager", False)) and load_dtype == torch.float16:
+        logging.info("8-bit bitsandbytes: сохраняем float16 activations вместо bfloat16.")
+    if not bool(model_cfg.get("enforce_eager", False)):
+        load_kwargs.pop("attn_implementation", None)
+        load_kwargs["torch_dtype"] = resolve_dtype(dtype)
+        logging.info("Using the model default attention backend for %s.", purpose)
+
+    model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+    model.eval()
+    logging.info("Transformers-модель для %s загружена: %.2fs", purpose, time.perf_counter() - t0)
+    return model
+
+
+def _cleanup_vllm() -> None:
+    try:
+        from vllm.distributed.parallel_state import (  # type: ignore[import-not-found]
+            destroy_distributed_environment,
+            destroy_model_parallel,
+        )
+
+        destroy_model_parallel()
+        destroy_distributed_environment()
+    except Exception as exc:
+        logging.debug("vLLM cleanup skipped/failed: %s", exc)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _generate_with_vllm(
+    *,
+    model_name: str,
+    model_cfg: Dict[str, Any],
+    tokenizer: Any,
+    formatted_prompts: List[str],
+    sorted_indices: List[int],
+    max_tokens: int,
+    do_sample: bool,
+    temperature: float,
+    top_p: float,
+    dtype: str,
+    seed: int,
+    request_batch_size: int,
+    vllm_tensor_parallel_size: Optional[int],
+    vllm_gpu_memory_utilization: Optional[float],
+    vllm_max_model_len: Optional[int],
+) -> List[BatchResult]:
+    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    try:
+        mp.set_start_method("spawn", force=True)
+    except RuntimeError:
+        pass
+
+    try:
+        from vllm import LLM, SamplingParams
+    except ImportError as exc:
+        raise RuntimeError(
+            "vLLM is required for the two-phase generation path. "
+            "Install `vllm` or use an environment that includes it."
+        ) from exc
+
+    tensor_parallel_size = (
+        vllm_tensor_parallel_size
+        or int(model_cfg.get("tensor_parallel_size") or _visible_gpu_count(default=1))
+    )
+    gpu_memory_utilization = (
+        float(vllm_gpu_memory_utilization)
+        if vllm_gpu_memory_utilization is not None
+        else float(model_cfg.get("gpu_memory_utilization", 0.90))
+    )
+
+    llm_kwargs: Dict[str, Any] = {
+        "model": model_name,
+        "trust_remote_code": True,
+        "dtype": dtype if dtype in {"auto", "float16", "bfloat16", "float32"} else "auto",
+        "tensor_parallel_size": tensor_parallel_size,
+        "gpu_memory_utilization": gpu_memory_utilization,
+        "seed": seed,
+    }
+    if vllm_max_model_len:
+        llm_kwargs["max_model_len"] = vllm_max_model_len
+    llm_kwargs.update(_vllm_quantization_kwargs(model_cfg, dtype))
+
+    logging.info(
+        "PHASE 1/2: vLLM generation: model=%s, tp=%d, max_tokens=%d, request_batch_size=%d",
+        model_name,
+        tensor_parallel_size,
+        max_tokens,
+        request_batch_size,
+    )
+    if llm_kwargs.get("quantization") == "bitsandbytes":
+        logging.info("vLLM quantization: bitsandbytes (%s).", model_cfg.get("quantization"))
+
+    llm = LLM(**llm_kwargs)
+    sampling_params = SamplingParams(
+        temperature=temperature if do_sample else 0.0,
+        top_p=top_p if do_sample else 1.0,
+        max_tokens=max_tokens,
+        seed=seed,
+    )
+
+    results: List[BatchResult] = [BatchResult(text="", log_probs=[], token_ids=[]) for _ in formatted_prompts]
+    pbar = tqdm(total=len(formatted_prompts), desc="vLLM generation")
+    global_batch_idx = 0
+    try:
+        for start in range(0, len(sorted_indices), request_batch_size):
+            end = min(start + request_batch_size, len(sorted_indices))
+            batch_indices = sorted_indices[start:end]
+            batch_prompts = [formatted_prompts[i] for i in batch_indices]
+
+            t_batch = time.perf_counter()
+            outputs = llm.generate(batch_prompts, sampling_params, use_tqdm=True)
+            elapsed = time.perf_counter() - t_batch
+            global_batch_idx += 1
+
+            for original_idx, request_output in zip(batch_indices, outputs):
+                if not getattr(request_output, "outputs", None):
+                    results[original_idx] = BatchResult(text="", log_probs=[], token_ids=[])
+                    continue
+                output = request_output.outputs[0]
+                text = str(getattr(output, "text", "") or "")
+                token_ids = _clean_generated_token_ids(getattr(output, "token_ids", []), tokenizer)
+                if not token_ids and text:
+                    token_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+                results[original_idx] = BatchResult(text=text, log_probs=[], token_ids=token_ids)
+
+            logging.info(
+                "vLLM batch %d (requests=%d): %.2fs (%.2fs/example)",
+                global_batch_idx,
+                len(batch_prompts),
+                elapsed,
+                elapsed / max(len(batch_prompts), 1),
+            )
+            pbar.update(len(batch_prompts))
+    finally:
+        pbar.close()
+        del llm
+        _cleanup_vllm()
+
+    return results
+
+
+def _generate_with_transformers(
+    *,
+    model_name: str,
+    model_cfg: Dict[str, Any],
+    tokenizer: Any,
+    prompts: List[str],
+    sorted_indices: List[int],
+    prompt_lengths: List[int],
+    max_tokens: int,
+    do_sample: bool,
+    temperature: float,
+    top_p: float,
+    dtype: str,
+    seed: int,
+    batch_size: int,
+) -> List[BatchResult]:
+    configure_reproducibility(seed)
+    logging.info("Transformers seed/determinism configured: %d. deterministic_algorithms=True", seed)
+    model = _load_transformers_model(model_name, model_cfg, dtype, purpose="generation+attention")
+
+    results: List[BatchResult] = [BatchResult(text="", log_probs=[], token_ids=None) for _ in prompts]
+    pbar = tqdm(total=len(prompts), desc="Transformers generation")
+    current_batch_size = max(1, batch_size)
+    offset = 0
+    global_batch_idx = 0
+    try:
+        while offset < len(sorted_indices):
+            max_prompt_tokens = prompt_lengths[sorted_indices[offset]] if sorted_indices else 1
+            effective_batch_size = _transformers_prefill_batch_size(
+                model_cfg,
+                current_batch_size,
+                max_prompt_tokens,
+            )
+            if effective_batch_size < current_batch_size:
+                logging.info(
+                    "8-bit Transformers prefill batch cap: requested=%d effective=%d max_prompt_tokens=%d",
+                    current_batch_size,
+                    effective_batch_size,
+                    max_prompt_tokens,
+                )
+            end = min(offset + effective_batch_size, len(sorted_indices))
+            batch_indices = sorted_indices[offset:end]
+            batch_prompts = [prompts[i] for i in batch_indices]
+            batch_lens = [prompt_lengths[i] for i in batch_indices]
+
+            try:
+                t_batch = time.perf_counter()
+                batch_results = generate_batch(
+                    model,
+                    tokenizer,
+                    batch_prompts,
+                    max_tokens,
+                    do_sample,
+                    temperature,
+                    top_p,
+                    collect_attention=True,
+                )
+                elapsed = time.perf_counter() - t_batch
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+                is_bnb_config_error = _is_bnb_8bit_cuda_config_error(exc)
+                if not _is_oom(exc) and not is_bnb_config_error:
+                    raise
+                if "launch failure" in str(exc).lower() or "unspecified" in str(exc).lower():
+                    raise RuntimeError(
+                        "CUDA контекст сломан после OOM (cudaErrorLaunchFailure). "
+                        "Требуется перезапуск процесса."
+                    ) from exc
+                failed_batch_size = max(1, len(batch_indices))
+                new_bs = max(1, failed_batch_size - max(1, failed_batch_size * 25 // 100))
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                gc.collect()
+                if new_bs >= failed_batch_size:
+                    raise RuntimeError(
+                        "CUDA/bitsandbytes ошибка даже при batch_size=1. "
+                        "Требуется перезапуск процесса или отключение 8-bit Transformers backend."
+                    ) from exc
+                logging.warning(
+                    "%s: Transformers batch_size=%d -> %d (offset=%d, prompt_tokens=%d-%d)",
+                    "bitsandbytes CUDA config error" if is_bnb_config_error else "OOM",
+                    failed_batch_size,
+                    new_bs,
+                    offset,
+                    min(batch_lens) if batch_lens else 0,
+                    max(batch_lens) if batch_lens else 0,
+                )
+                current_batch_size = min(current_batch_size, new_bs)
+                continue
+
+            if len(batch_results) != len(batch_indices):
+                raise RuntimeError(
+                    f"generate_batch returned {len(batch_results)} results for {len(batch_indices)} prompts."
+                )
+            for original_idx, br in zip(batch_indices, batch_results):
+                results[original_idx] = br
+
+            global_batch_idx += 1
+            logging.info(
+                "Transformers batch %d (bs=%d, prompt_tokens=%d-%d): %.2fs (%.2fs/example)",
+                global_batch_idx,
+                len(batch_indices),
+                min(batch_lens) if batch_lens else 0,
+                max(batch_lens) if batch_lens else 0,
+                elapsed,
+                elapsed / max(len(batch_indices), 1),
+            )
+            pbar.update(len(batch_results))
+            offset = end
+    finally:
+        pbar.close()
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return results
 
 
 # ── воспроизводимость ───────────────────────────────────────────────────────
@@ -107,12 +519,20 @@ def save_generations(
     if has_attention:
         attn_path = _attn_path(path)
         valid_indices = [i for i, x in enumerate(all_attention) if x is not None]
-        np.savez_compressed(
-            str(attn_path),
-            **{str(i): all_attention[i] for i in valid_indices},
+        attention_arrays: Dict[str, np.ndarray] = {}
+        for i in valid_indices:
+            attention = all_attention[i]
+            if attention is not None:
+                attention_arrays[str(i)] = attention
+        archive_payload: Dict[str, Any] = dict(attention_arrays)
+        archive_payload.update(
             _index=np.array(valid_indices, dtype=np.int64),
             _total=np.array([len(all_attention)], dtype=np.int64),
             _format=np.array(["diag_generated_block"]),
+        )
+        np.savez_compressed(
+            str(attn_path),
+            **archive_payload,
         )
         logging.info("Карты внимания сохранены: %s", attn_path)
     else:
@@ -155,7 +575,31 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--temperature", type=float, default=None, help="Температура сэмплинга.")
     p.add_argument("--top-p", type=float, default=None, help="Top-p (nucleus sampling).")
     p.add_argument("--seed", type=int, default=None, help="Сид; по умолчанию из runtime-конфига.")
-    p.add_argument("--batch-size", type=int, default=64, help="Размер батча.")
+    p.add_argument(
+        "--generation-backend",
+        choices=["auto", "vllm", "transformers"],
+        default="auto",
+        help="Backend генерации: auto использует Transformers для 8-bit и vLLM для остальных.",
+    )
+    p.add_argument("--batch-size", type=int, default=256, help="Размер чанка запросов vLLM / scoring.")
+    p.add_argument(
+        "--vllm-tensor-parallel-size",
+        type=int,
+        default=None,
+        help="Tensor parallel size для vLLM; по умолчанию из model config или CUDA_VISIBLE_DEVICES.",
+    )
+    p.add_argument(
+        "--vllm-gpu-memory-utilization",
+        type=float,
+        default=None,
+        help="Доля VRAM для vLLM KV-cache; по умолчанию из model config.",
+    )
+    p.add_argument(
+        "--vllm-max-model-len",
+        type=int,
+        default=None,
+        help="Опциональный max_model_len для vLLM.",
+    )
     p.add_argument(
         "--log-level", default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -207,8 +651,11 @@ def main() -> None:
     model_cfg.update(ds_model_overrides)
 
     seed = resolve_seed(args.seed, runtime_cfg.get("seed"), default=DEFAULT_SEED)
-    configure_reproducibility(seed)
-    logging.info("Сид зафиксирован: %d. deterministic_algorithms=True", seed)
+    logging.info(
+        "Сид зафиксирован: %d. vLLM multiprocessing=%s; CUDA deterministic setup будет выполнен перед Transformers-фазой.",
+        seed,
+        os.environ.get("VLLM_WORKER_MULTIPROC_METHOD"),
+    )
 
     model_name  = args.model       or model_cfg["name"]
     dtype       = args.dtype       or model_cfg.get("dtype", "float16")
@@ -218,262 +665,157 @@ def main() -> None:
     top_p       = args.top_p       if args.top_p is not None else float(model_cfg.get("top_p", 0.95))
     limit       = args.limit       if args.limit is not None else runtime_cfg.get("limit")
     prompt_template = prompt_cfg["template"]
+    generation_backend = _resolve_generation_backend(args.generation_backend, model_cfg)
+    logging.info(
+        "Generation backend: %s (requested=%s, quantization=%s)",
+        generation_backend,
+        args.generation_backend,
+        model_cfg.get("quantization") or "none",
+    )
 
     # -- загрузка датасета --
     t0 = time.perf_counter()
-    ds = load_dataset(ds_cfg["hf_path"], ds_cfg.get("hf_config"), split=ds_cfg["split"])
-    ds, source_indices, dataset_selection = apply_dataset_selection(
-        ds,
-        ds_cfg,
-        runtime_limit=limit,
-        seed=seed,
-    )
-    logging.info(
-        "Датасет загружен (%d/%d примеров): %.2fs",
-        len(ds),
-        dataset_selection["original_size"],
-        time.perf_counter() - t0,
-    )
-    logging.info(
-        "Выборка датасета: type=%s, seed=%d, сохранено индексов=%d",
-        dataset_selection["type"],
-        seed,
-        len(source_indices),
-    )
+    ds = load_configured_dataset(ds_cfg)
+    if limit:
+        ds = ds.select(range(min(limit, len(ds))))
+    logging.info("Датасет загружен (%d примеров): %.2fs", len(ds), time.perf_counter() - t0)
 
     all_prompts: List[str] = []
     all_golds: List[str] = []
     for row in ds:
-        question = str(row.get(ds_cfg["question_col"], "") or "")
-        input = str(row.get(ds_cfg["input_col"], "") or "") if ds_cfg.get("input_col") else ""
+        row_dict = cast(Dict[str, Any], row)
+        question = str(row_dict.get(ds_cfg["question_col"], "") or "")
+        input = str(row_dict.get(ds_cfg["input_col"], "") or "") if ds_cfg.get("input_col") else ""
         if prompt_template.find("{input}") >= 0:
             prompt = prompt_template.format(question=question, input=input)
         else:
             prompt = prompt_template.format(question=question)
         all_prompts.append(prompt)
-        all_golds.append(parse_gold_answer(ds_cfg, row))
+        all_golds.append(parse_gold_answer(ds_cfg, row_dict))
 
-    # -- загрузка модели --    t0 = time.perf_counter()
-    logging.info("Загрузка модели %s ...", model_name)
-
+    # -- tokenizer + prompt ids shared by both phases --
+    t0 = time.perf_counter()
+    logging.info("Загрузка токенизатора %s ...", model_name)
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True, padding_side="left")
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
-
-    load_kwargs: Dict[str, Any] = dict(
-        trust_remote_code=True,
-        torch_dtype=resolve_dtype(dtype),
-        device_map="auto",
-    )
-
-    quantization = model_cfg.get("quantization")
-    if quantization == "4bit":
-        load_kwargs["quantization_config"] = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_compute_dtype=resolve_dtype(dtype),
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_quant_type="nf4",
+    formatted_prompts, prompt_token_ids = _format_and_tokenize_prompts(tokenizer, all_prompts)
+    prompt_lengths = [len(ids) for ids in prompt_token_ids]
+    sorted_indices = sorted(range(len(all_prompts)), key=lambda i: prompt_lengths[i], reverse=True)
+    if prompt_lengths:
+        sorted_lengths = sorted(prompt_lengths)
+        median_len = sorted_lengths[len(sorted_lengths) // 2]
+        logging.info(
+            "LENGTH-BUCKET: prompt tokens min/median/max = %d/%d/%d; tokenize+format: %.2fs",
+            sorted_lengths[0], median_len, sorted_lengths[-1], time.perf_counter() - t0,
         )
-        logging.info("Квантизация: 4-bit (NF4).")
-    elif quantization == "8bit":
-        load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
-        logging.info("Квантизация: 8-bit.")
 
-    # Карты внимания требуют eager attention и отключения sliding window.
-    attn_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
-    attn_config.sliding_window = None
-    load_kwargs["config"] = attn_config
-    if bool(model_cfg.get("enforce_eager", False)):
-        load_kwargs["attn_implementation"] = "eager"
-    # Eager attention нестабилен с float16 -> переключаем на bfloat16.
-    if bool(model_cfg.get("enforce_eager", False)) and load_kwargs["torch_dtype"] == torch.float16:
-        load_kwargs["torch_dtype"] = torch.bfloat16
-        logging.info("Переключение на bfloat16 для надёжного сбора attention.")
-
-    if not bool(model_cfg.get("enforce_eager", False)):
-        load_kwargs.pop("attn_implementation", None)
-        load_kwargs["torch_dtype"] = resolve_dtype(dtype)
-        logging.info("Using the model default attention backend for generation.")
-
-    model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
-    model.eval()
-    logging.info("Модель загружена: %.2fs", time.perf_counter() - t0)
-
-    # -- генерация с автоопределением размера батча по VRAM --
-    PROBE_BATCH_SIZE = 16      # размер пробного батча
-    TARGET_FILL      = 0.75   # целевая загрузка VRAM
-    OOM_STEP         = 50      # процент уменьшения батча при OOM
-
-    preds: List[str] = []
-    raw_texts: List[str] = []
-    golds: List[str] = []
-    log_likelihoods: List[List[float]] = []
-    all_greedy_tokens: List[Optional[List[int]]] = []
-    all_attention: List[Optional[np.ndarray]] = []
-
+    max_batch_size = max(1, args.batch_size)
     n_total = len(all_prompts)
-    t_gen_start = time.perf_counter()
-    pbar = tqdm(total=n_total, desc=f"Генерация ({args.dataset})")
-    global_batch_idx = 0
+    golds: List[str] = list(all_golds)
 
-    # ── 1. VRAM после загрузки модели (per-GPU) ───────────────────────────
-    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    if n_gpus > 0:
-        baseline_per_gpu = [torch.cuda.memory_allocated(i) for i in range(n_gpus)]
-        total_per_gpu    = [torch.cuda.get_device_properties(i).total_memory for i in range(n_gpus)]
-        torch.cuda.reset_peak_memory_stats()
-        for i in range(n_gpus):
-            logging.info(
-                "VRAM GPU %d: %.2f GB занято / %.2f GB (%.1f%%)",
-                i,
-                baseline_per_gpu[i] / 1e9,
-                total_per_gpu[i] / 1e9,
-                100.0 * baseline_per_gpu[i] / total_per_gpu[i],
-            )
+    if generation_backend == "transformers":
+        t_gen_start = time.perf_counter()
+        generation_results = _generate_with_transformers(
+            model_name=model_name,
+            model_cfg=model_cfg,
+            tokenizer=tokenizer,
+            prompts=all_prompts,
+            sorted_indices=sorted_indices,
+            prompt_lengths=prompt_lengths,
+            max_tokens=max_tokens,
+            do_sample=do_sample,
+            temperature=temperature,
+            top_p=top_p,
+            dtype=dtype,
+            seed=seed,
+            batch_size=max_batch_size,
+        )
+        logging.info("Transformers generation+attention завершены: %.2fs", time.perf_counter() - t_gen_start)
+        preds: List[str] = [extract_boxed_content(br.text) or "" for br in generation_results]
+        raw_texts: List[str] = [br.text for br in generation_results]
+        log_likelihoods: List[List[float]] = [br.log_probs for br in generation_results]
+        all_greedy_tokens: List[Optional[List[int]]] = [br.token_ids for br in generation_results]
+        all_attention: List[Optional[np.ndarray]] = [br.attention for br in generation_results]
     else:
-        baseline_per_gpu = []
-        total_per_gpu    = []
+        # -- phase 1: fast autoregressive decoding with vLLM --
+        t_gen_start = time.perf_counter()
+        generation_results = _generate_with_vllm(
+            model_name=model_name,
+            model_cfg=model_cfg,
+            tokenizer=tokenizer,
+            formatted_prompts=formatted_prompts,
+            sorted_indices=sorted_indices,
+            max_tokens=max_tokens,
+            do_sample=do_sample,
+            temperature=temperature,
+            top_p=top_p,
+            dtype=dtype,
+            seed=seed,
+            request_batch_size=max_batch_size,
+            vllm_tensor_parallel_size=args.vllm_tensor_parallel_size,
+            vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+            vllm_max_model_len=args.vllm_max_model_len,
+        )
+        logging.info("PHASE 1/2 завершена: %.2fs", time.perf_counter() - t_gen_start)
 
-    # ── 2. Пробный батч ───────────────────────────────────────────────────
-    current_probe_size = min(PROBE_BATCH_SIZE, n_total, max(1, args.batch_size))
-    logging.info("AUTO-BS: пробный батч (%d примеров)...", current_probe_size)
-    probe_results = None
-    while current_probe_size >= 1:
+        preds = [extract_boxed_content(br.text) or "" for br in generation_results]
+        raw_texts = [br.text for br in generation_results]
+        log_likelihoods = [[] for _ in generation_results]
+        all_greedy_tokens = [br.token_ids for br in generation_results]
+        all_attention = [None] * n_total
+
+        # -- phase 2: teacher-forced scoring + attention with Transformers --
+        configure_reproducibility(seed)
+        logging.info("Transformers seed/determinism configured: %d. deterministic_algorithms=True", seed)
+        model = _load_transformers_model(model_name, model_cfg, dtype, purpose="scoring/attention")
+
+        score_order = sorted(
+            range(n_total),
+            key=lambda i: prompt_lengths[i] + len(all_greedy_tokens[i] or []),
+            reverse=True,
+        )
+        t_score_start = time.perf_counter()
+        pbar = tqdm(total=n_total, desc="Transformers scoring")
         try:
-            probe_results = generate_batch(
-                model, tokenizer, all_prompts[:current_probe_size], max_tokens,
-                do_sample, temperature, top_p,
-                collect_attention=True,
-            )
-            break
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
-            if not _is_oom(exc):
-                raise
-            new_ps = max(1, current_probe_size - max(1, current_probe_size * OOM_STEP // 100))
-            torch.cuda.empty_cache()
+            for start in range(0, n_total, max_batch_size):
+                end = min(start + max_batch_size, n_total)
+                batch_indices = score_order[start:end]
+                batch_prompt_ids = [prompt_token_ids[i] for i in batch_indices]
+                batch_results = [
+                    BatchResult(
+                        text=raw_texts[i],
+                        log_probs=[],
+                        token_ids=all_greedy_tokens[i],
+                    )
+                    for i in batch_indices
+                ]
+                batch_lens = [prompt_lengths[i] + len(all_greedy_tokens[i] or []) for i in batch_indices]
+
+                t_batch = time.perf_counter()
+                scored_results = attach_attention_maps(model, batch_prompt_ids, batch_results)
+                elapsed = time.perf_counter() - t_batch
+                for original_idx, br in zip(batch_indices, scored_results):
+                    log_likelihoods[original_idx] = br.log_probs
+                    all_attention[original_idx] = br.attention
+                logging.info(
+                    "Scoring batch %d-%d (n=%d, total_tokens=%d-%d): %.2fs (%.2fs/example)",
+                    start + 1,
+                    end,
+                    len(batch_indices),
+                    min(batch_lens) if batch_lens else 0,
+                    max(batch_lens) if batch_lens else 0,
+                    elapsed,
+                    elapsed / max(len(batch_indices), 1),
+                )
+                pbar.update(len(batch_indices))
+        finally:
+            pbar.close()
+            del model
             gc.collect()
             if torch.cuda.is_available():
-                torch.cuda.reset_peak_memory_stats()
-            if new_ps == current_probe_size:  # уже 1, уменьшить нельзя
-                raise RuntimeError(
-                    "CUDA OOM даже при probe_size=1. Недостаточно памяти GPU."
-                ) from exc
-            logging.warning("OOM: пробный батч %d -> %d", current_probe_size, new_ps)
-            current_probe_size = new_ps
-    assert probe_results is not None  # гарантируется циклом выше
-    global_batch_idx += 1
-
-    # ── 3–4. Вычисляем оптимальный размер батча (per-GPU, bottleneck) ────
-    if n_gpus > 0:
-        peak_per_gpu  = [torch.cuda.max_memory_allocated(i) for i in range(n_gpus)]
-        delta_per_gpu = [peak_per_gpu[i] - baseline_per_gpu[i] for i in range(n_gpus)]
-
-        # На каждом GPU: сколько батчей такого же размера поместится до TARGET_FILL
-        max_bs_per_gpu: List[int] = []
-        for i in range(n_gpus):
-            delta = delta_per_gpu[i]
-            if delta <= 0:
-                max_bs_per_gpu.append(10 ** 6)  # этот GPU не участвует — не ограничиваем
-                continue
-            allowed = max(total_per_gpu[i] * TARGET_FILL - baseline_per_gpu[i], 0.0)
-            max_bs_per_gpu.append(max(1, int(allowed / delta * current_probe_size)))
-            logging.info(
-                "AUTO-BS GPU %d: delta=%.0f MB для %d примеров -> %.1f MB/пример, "
-                "свободно %.2f GB, max_bs=%d",
-                i,
-                delta / 1e6,
-                current_probe_size,
-                delta / current_probe_size / 1e6,
-                (total_per_gpu[i] - baseline_per_gpu[i]) / 1e9,
-                max_bs_per_gpu[-1],
-            )
-
-        auto_batch_size = min(max_bs_per_gpu)  # ограничивающий GPU
-        current_batch_size = min(auto_batch_size, max(1, args.batch_size))
-        bottleneck = max_bs_per_gpu.index(auto_batch_size)
-        logging.info(
-            "AUTO-BS: оптимальный bs=%d (≈%.0f%% VRAM, ограничивающий GPU %d)",
-            current_batch_size, TARGET_FILL * 100, bottleneck,
-        )
-        if current_batch_size < auto_batch_size:
-            logging.info("AUTO-BS: capped by --batch-size=%d.", args.batch_size)
-    else:
-        current_batch_size = args.batch_size
-        logging.warning("AUTO-BS: CUDA недоступна, используем --batch-size=%d.", current_batch_size)
-
-    # Сохраняем результаты пробного батча
-    for j, br in enumerate(probe_results):
-        pred = extract_boxed_content(br.text) or ""
-        preds.append(pred)
-        raw_texts.append(br.text)
-        golds.append(all_golds[j])
-        log_likelihoods.append(br.log_probs)
-        all_greedy_tokens.append(br.token_ids)
-        all_attention.append(br.attention)
-    pbar.update(current_probe_size)
-    offset = current_probe_size
-
-    # ── 5. Основной цикл генерации ────────────────────────────────────────
-    while offset < n_total:
-        end = min(offset + current_batch_size, n_total)
-        batch_prompts = all_prompts[offset:end]
-
-        try:
-            t_batch = time.perf_counter()
-            batch_results = generate_batch(
-                model, tokenizer, batch_prompts, max_tokens,
-                do_sample, temperature, top_p,
-                collect_attention=True,
-            )
-            elapsed = time.perf_counter() - t_batch
-            global_batch_idx += 1
-            logging.info(
-                "Батч %d (bs=%d): %.2fs (%d примеров, %.2fs/пример)",
-                global_batch_idx, current_batch_size, elapsed,
-                len(batch_prompts), elapsed / len(batch_prompts),
-            )
-
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
-            if not _is_oom(exc):
-                raise
-            # cudaErrorLaunchFailure («not a recoverable OOM») — CUDA-контекст
-            # невосстановим, перезапуск процесса вне. Ретрай невозможен.
-            if "launch failure" in str(exc).lower() or "unspecified" in str(exc).lower():
-                raise RuntimeError(
-                    "CUDA контекст сломан после OOM (cudaErrorLaunchFailure). "
-                    "Требуется перезапуск процесса."
-                ) from exc
-            new_bs = max(1, current_batch_size - max(1, current_batch_size * OOM_STEP // 100))
-            try:
                 torch.cuda.empty_cache()
-            except Exception:
-                pass  # CUDA контекст может быть поврёждён после OOM
-            gc.collect()
-            if new_bs == current_batch_size:
-                raise RuntimeError(
-                    "CUDA OOM даже при batch_size=1. "
-                    "Недостаточно памяти GPU для генерации."
-                ) from exc
-            logging.warning("OOM: batch_size=%d → %d (offset=%d)", current_batch_size, new_bs, offset)
-            current_batch_size = new_bs
-            continue
-
-        for j, br in enumerate(batch_results):
-            pred = extract_boxed_content(br.text) or ""
-            preds.append(pred)
-            raw_texts.append(br.text)
-            golds.append(all_golds[offset + j])
-            log_likelihoods.append(br.log_probs)
-            all_greedy_tokens.append(br.token_ids)
-            all_attention.append(br.attention)
-
-        pbar.update(len(batch_results))
-        offset = end
-
-    pbar.close()
-
-    t_gen_total = time.perf_counter() - t_gen_start
-    logging.info("Генерация завершена: %.2fs", t_gen_total)
+        logging.info("PHASE 2/2 завершена: %.2fs", time.perf_counter() - t_score_start)
 
     # Оперативная фиксация точности.
     n_correct = sum(1 for p, g in zip(preds, golds) if p.strip() == g.strip())
