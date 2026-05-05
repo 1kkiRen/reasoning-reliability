@@ -42,6 +42,7 @@ from src.config_loader import (
     load_runtime_config,
 )
 from src.dataset_loading import load_configured_dataset
+from src.dataset_selection import apply_dataset_selection
 from src.generation import BatchResult, attach_attention_maps, generate_batch, resolve_dtype
 from src.reproducibility import DEFAULT_SEED, configure_reproducibility, resolve_seed
 
@@ -676,9 +677,20 @@ def main() -> None:
     # -- загрузка датасета --
     t0 = time.perf_counter()
     ds = load_configured_dataset(ds_cfg)
-    if limit:
-        ds = ds.select(range(min(limit, len(ds))))
-    logging.info("Датасет загружен (%d примеров): %.2fs", len(ds), time.perf_counter() - t0)
+    ds, source_indices, dataset_selection = apply_dataset_selection(
+        ds,
+        ds_cfg,
+        runtime_limit=limit,
+        seed=seed,
+    )
+    logging.info(
+        "Датасет загружен (%d/%d примеров, selection=%s, seed=%d): %.2fs",
+        len(ds),
+        dataset_selection["original_size"],
+        dataset_selection["type"],
+        seed,
+        time.perf_counter() - t0,
+    )
 
     all_prompts: List[str] = []
     all_golds: List[str] = []
