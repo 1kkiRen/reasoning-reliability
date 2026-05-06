@@ -85,7 +85,7 @@ CUDA_VISIBLE_DEVICES=0,1 python generate.py \
 2. Выберите **Reopen in Container**.
 3. Запускайте команды из терминала контейнера.
 
-Devcontainer устанавливает зависимости из `.devcontainer/requirements-dev.txt` и `lm-polygraph/requirements.txt`. В Dockerfile отдельно закреплён `torch==2.9.1` под CUDA 13, поэтому requirements lm-polygraph устанавливаются без `--ignore-installed`, чтобы не заменить CUDA wheel.
+Devcontainer использует один системный Python из базового `vllm`-образа для `generate.py`, `evaluate.py` и зависимостей `lm-polygraph`.
 
 ## Типовой Запуск
 
