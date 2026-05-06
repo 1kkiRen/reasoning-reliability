@@ -15,6 +15,7 @@
 set -euo pipefail
 
 export HF_HOME="/workspace/.cache/huggingface"
+export CUBLAS_WORKSPACE_CONFIG=":4096:8"
 
 # ── конфигурация ────────────────────────────────────────────────────────────
 MODELS=(
