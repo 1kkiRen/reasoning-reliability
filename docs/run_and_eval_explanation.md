@@ -22,8 +22,8 @@
 
 Проект реализует **end-to-end пайплайн** для оценки надёжности рассуждений языковых моделей:
 
-1. Загружает языковую модель (HuggingFace Transformers) и датасет.
-2. Генерирует ответы модели на математические задачи.
+1. Загружает датасет из Hugging Face Hub или локального `datasets.save_to_disk` артефакта.
+2. Генерирует ответы модели на математические задачи через Transformers или двухфазный режим vLLM decode + Transformers scoring/attention.
 3. Извлекает финальные ответы из `\boxed{}` формата.
 4. Вычисляет **метрики качества** (Accuracy, BERTScore, F1).
 5. Вычисляет **метрики калибровки** неопределённости:
@@ -31,7 +31,9 @@
    - **AUROC** — площадь под ROC-кривой для бинарной задачи «правильно/неправильно».
    - **ECE** (Expected Calibration Error) для оценщиков неопределённости:
      - Perplexity
+     - MaximumSequenceProbability
      - AttentionScore
+     - PTrue
 6. Выводит результаты в форматах Markdown или LaTeX.
 
 Код разделён на **самостоятельные модули**, а метрики реализованы как **подключаемые плагины** с автоматическим обнаружением.
@@ -45,16 +47,18 @@
 ```
 generate.py                  ← генерация: auto backend (vLLM или Transformers) + attention/logprobs, сохранение JSON
 evaluate.py                  ← оценка: загрузка генераций, UE-оценщики, метрики, таблица
-run_and_evaluate.py          ← монолитный скрипт (generation + evaluation вместе; опциональный режим)
 
 src/                         ← основной пакет библиотеки
   __init__.py
   polygraph_setup.py         ← bootstrap lm-polygraph namespace packages
   config_loader.py           ← загрузка YAML-конфигов
+  dataset_loading.py         ← загрузка HF/local datasets по YAML-конфигу
+  dataset_selection.py       ← deterministic subset/limit + metadata/source_indices
   answer_utils.py            ← extract_boxed_content(), parse_gold_answer()
   attention_score_compat.py  ← AttentionScore для полного и компактного attention-формата
   formatting.py              ← render_markdown(), render_latex(), fmt()
   generation.py              ← generate_one(), generate_batch(), BatchResult, attach_attention_maps()
+  reproducibility.py         ← seed + deterministic CUDA/PyTorch setup
   ue_estimators.py           ← compute_uncertainty(), ece_metric_for_ue(), ue_requires_whitebox()
   metrics/                   ← плагинная система метрик (авто-обнаружение)
     __init__.py              ← реестр: discover_metrics(), get_metrics(), get_all_columns()
@@ -75,7 +79,8 @@ configs/                     ← YAML-конфигурации
 
 scripts/                     ← запускающие скрипты
   run_all.sh                 ← batch-запуск generate.py + evaluate.py для всех моделей
-  run_eval.sh                ← batch-запуск монолитного run_and_evaluate.py
+  translate_datasets.py      ← перевод датасетов в локальные русскоязычные артефакты
+  run_translate_datasets.sh  ← wrapper для translate_datasets.py
 
 docs/                        ← документация
   run_and_eval_explanation.md
@@ -116,7 +121,7 @@ lm-polygraph/                ← vendored lm-polygraph (submodule)
 
 ```
 configs/
-├── dataset/      # YAML-конфиги датасетов: HF path, split, колонки вопроса и правила извлечения gold
+├── dataset/      # YAML-конфиги датасетов: HF/local source, split, колонки, selection, gold parser
 ├── model/        # qwen2_5_math_1_5b.yaml — имя модели, dtype, параметры сэмплирования
 ├── prompt/       # qwen_math.yaml — шаблон промпта с {question}
 ├── runtime/      # default.yaml — seed, output_dir, limit
@@ -124,6 +129,13 @@ configs/
 ```
 
 Приоритет: **CLI-аргументы > dataset-level overrides > model config > defaults**.
+
+Датасет-конфиги поддерживают два источника данных:
+
+- Hugging Face Hub: `hf_path`, опционально `hf_config`, `split`, `data_files`, `data_dir`, `trust_remote_code`.
+- Локальные артефакты: `load_from_disk: true` и `disk_path`, которые загружаются через `datasets.load_from_disk()`.
+
+Опциональный блок `selection` применяется до `--limit`. Сейчас реализован `type: random_subset` с полями `size` и `preserve_order`; выборка детерминируется общим seed. `generate.py` сохраняет исходные индексы выбранных строк в `source_indices`, а параметры выборки — в `metadata.dataset_selection`.
 
 ---
 
@@ -154,9 +166,10 @@ class MetricContext:
     golds: List[str]                    # эталонные ответы
     log_likelihoods: List[List[float]]  # log-probs для каждого токена
     input_texts: Optional[List[str]]    # исходные промпты (нужны для PTrue и stats)
+    raw_texts: Optional[List[str]]      # полные решения (нужны для PTrue full_solution)
     quality_metric_name: str            # "accuracy" | "bertscore" | "f1"
     bert_scorer: Any                    # BertScoreMetric (или None)
-    auroc_threshold: float              # порог бинаризации для BERTScore
+    auroc_threshold: float              # порог бинаризации для BERTScore/F1
     extra_stats: Optional[Dict]         # доп. статистика (attention, tokens)
     args: Any                           # argparse.Namespace (CLI-флаги)
     model: Any                          # WhiteboxModel (нужен для PTrue; иначе None)
@@ -239,13 +252,13 @@ if _src not in sys.path:
 
 ### `extract_boxed_content(text: str) -> Optional[str]`
 
-Извлекает содержимое из `\boxed{...}` в ответе модели. Использует ручной парсинг со счётчиком глубины вложенности фигурных скобок.
+Извлекает содержимое последнего блока `\boxed{...}` в ответе модели. Использует ручной парсинг со счётчиком глубины вложенности фигурных скобок.
 
 **Алгоритм:**
-1. Находит маркер `\boxed` в тексте.
-2. Ищет открывающую `{` после маркера.
+1. Последовательно ищет маркер `\boxed{` в тексте.
+2. Для каждого найденного блока начинает разбор с открывающей `{`.
 3. Считает глубину вложенности `{}`.
-4. Когда глубина возвращается к 0, возвращает содержимое.
+4. Когда глубина возвращается к 0, запоминает содержимое; после обхода возвращает последний корректный блок.
 
 **Пример:**
 ```
@@ -265,12 +278,16 @@ if _src not in sys.path:
 Выход: "154"
 ```
 
+Если разделителя `####` нет, функция возвращает последнюю непустую строку решения; если решение пустое — пустую строку.
+
 ### `parse_gold_answer(ds_cfg, row) -> str`
 
 Универсальная функция, управляемая полями конфига датасета:
 
 - `gold_col` — из какой колонки брать эталонный ответ
 - `gold_parser` — как его извлекать
+
+Если `gold_col` не задан, но есть старое поле `answer_col`, загрузчик конфигов использует его как `gold_col`.
 
 Поддерживаемые режимы:
 
@@ -395,6 +412,8 @@ class BatchResult:
 | `perplexity`, `ppl` | `perplexity` | `Perplexity` | — |
 | `maxprob`, `max_probability` | `maxprob` | `MaximumSequenceProbability` | — |
 | `p_true`, `ptrue` | `p_true` | `PTrue` | whitebox-модель остаётся в памяти |
+| `p_true_final`, `ptrue_final_answer` | `p_true_final` | `PTrue` | использует извлечённый финальный ответ |
+| `p_true_full`, `ptrue_full_solution` | `p_true_full` | `PTrue` | использует полный `raw_texts` |
 | `attention_score`, `attn` | `attention_score` | `AttentionScore` | `.attn.npz` из `generate.py` |
 
 ### Ключевые функции
@@ -407,7 +426,7 @@ def compute_uncertainty(ctx, ue_name, *, whitebox_model=None, attention_layer=No
     """
 
 def ue_requires_whitebox(ue_name: str) -> bool:
-    """Труе для оценщиков, которым нужна whitebox-модель (т.е. p_true)."""
+    """True для оценщиков, которым нужна whitebox-модель (семейство p_true)."""
 
 def ece_metric_for_ue(ue_name: str) -> str:
     """Возвращает имя ECE-модуля для выбранного UE. Импортируется в main() для фильтрации ннеподходящих ECE."""
@@ -420,6 +439,8 @@ def list_supported_estimators() -> Tuple[str, ...]:
 ```
 
 **Как выбирается ECE-модуль:** Для каждого UE-оценщика `ece_metric_for_ue()` возвращает соответствующий модуль-имя, а `main()` фильтрует остальные ECE-модули из ячейки (чтобы не считать несущественные ECE).
+
+Для `PTrue` перед расчётом проверяется, что строка `"True"` токенизируется в один токен для выбранной модели. Расчёт выполняется микробатчами через `--p-true-batch-size`, потому что `PromptCalculator` в lm-polygraph не разбивает большой набор примеров сам.
 
 ---
 
@@ -435,10 +456,10 @@ def list_supported_estimators() -> Tuple[str, ...]:
 1. Строит `stats` dict для lm-polygraph из `ctx.preds`, `ctx.log_likelihoods` и `ctx.extra_stats`.
 2. `AccuracyMetric()` — exact match после `.strip()`.
 3. Если `quality_metric_name == "bertscore"`: `BertScoreMetric()` — семантическое сходство (0..1).
-4. Если `quality_metric_name == "f1"`: token-overlap F1 по извлечённым финальным ответам (0..1).
-4. Вычисляет `Perplexity()(stats)` — оценка неопределённости.
-5. Бинаризует quality (для AUROC/ECE).
-6. Записывает в `ctx`: `accuracy_scores`, `quality_scores`, `binary_quality`, `uncertainty`, `stats`.
+4. Если `quality_metric_name == "f1"`: token-overlap F1 по извлечённым финальным ответам (0..1), с явным поведением для пустых ответов.
+5. Вычисляет `Perplexity()(stats)` — начальную оценку неопределённости.
+6. Бинаризует quality для AUROC/ECE: для `accuracy` берёт 0/1 как есть, для `bertscore` и `f1` применяет `ctx.auroc_threshold`.
+7. Записывает в `ctx`: `accuracy_scores`, `quality_scores`, `binary_quality`, `uncertainty`, `stats`.
 
 **Запускается первым** (order=0), потому что все остальные метрики зависят от заполненного контекста.
 
@@ -450,7 +471,7 @@ def list_supported_estimators() -> Tuple[str, ...]:
 
 **Столбцы:** `PRR`, `PRR_norm`
 
-**CLI-флаги:** `--prr` / `--no-prr`
+**Управление:** модуль читает `ctx.args.prr`; текущий `evaluate.py` выставляет `prr=True` и не регистрирует `--no-prr`.
 
 **Что делает:**
 - Использует `PredictionRejectionArea()` из lm-polygraph.
@@ -467,7 +488,7 @@ def list_supported_estimators() -> Tuple[str, ...]:
 
 **Столбцы:** `AUROC`
 
-**CLI-флаги:** `--auroc` / `--no-auroc`
+**Управление:** модуль читает `ctx.args.auroc`; текущий `evaluate.py` выставляет `auroc=True` и не регистрирует `--no-auroc`.
 
 **Что делает:**
 - Бинаризует quality: `1` если correct, `0` если incorrect.
@@ -482,7 +503,7 @@ def list_supported_estimators() -> Tuple[str, ...]:
 
 **Столбцы:** `ECE`
 
-**CLI-флаги:** `--ece` / `--no-ece`
+**Управление:** модуль читает `ctx.args.ece`; текущий `evaluate.py` выставляет `ece=True` и не регистрирует `--no-ece`.
 
 **Что делает:**
 ```python
@@ -499,7 +520,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 **Столбцы:** `ECE`
 
-**CLI-флаги:** `--ece` / `--no-ece`
+**Управление:** модуль читает `ctx.args.ece`; текущий `evaluate.py` выставляет `ece=True` и не регистрирует `--no-ece`.
 
 **Что делает:**
 - Использует `ctx.uncertainty` (PTrue).
@@ -542,7 +563,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 ## 9. CLI и точки входа: `generate.py` и `evaluate.py`
 
-Пайплайн разделён на два скрипта. Монолитный `run_and_evaluate.py` также сохранён для сценариев, где нужно выполнить генерацию и оценку в одном процессе. Скрипт `scripts/run_eval.sh` сейчас запускает именно этот монолитный режим.
+Пайплайн разделён на два скрипта: `generate.py` сохраняет генерации и статистику, а `evaluate.py` переиспользует эти артефакты для расчёта метрик. В текущей версии репозитория монолитного `run_and_evaluate.py` и `scripts/run_eval.sh` нет.
 
 ---
 
@@ -555,13 +576,15 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--dataset` | обязательный | Имя конфига датасета (`gsm8k`, `math500`, `omnimath`, `putnam_axiom_v1`, `putnam_axiom_v2`, ...) |
 | `--model-config` | `qwen2_5_math_1_5b` | Имя конфига модели |
 | `--prompt-config` | `qwen_math` | Имя конфига промпта |
+| `--runtime-config` | `default` | Имя runtime-конфига |
 | `--model` | из конфига | Переопределение имени/пути модели |
 | `--dtype` | из конфига | Переопределение dtype |
-| `--limit` | из конфига | Ограничение числа примеров |
+| `--limit` | из конфига/runtime | Ограничение числа примеров после dataset selection |
 | `--max-tokens` | из конфига | Максимум новых токенов |
 | `--do-sample` | из конфига | Включить стохастический сэмплинг |
 | `--temperature` | из конфига | Температура сэмплирования |
 | `--top-p` | из конфига | Top-p (nucleus sampling) |
+| `--seed` | runtime seed или `42` | Сид для выборки, Transformers-фазы и metadata |
 | `--generation-backend` | `auto` | `auto`, `vllm` или `transformers`; в `auto` 8-bit модели генерируются через Transformers, остальные через vLLM |
 | `--batch-size` | `256` | Размер чанка запросов vLLM и чанка второй scoring-фазы |
 | `--vllm-tensor-parallel-size` | из model config или `CUDA_VISIBLE_DEVICES` | Tensor parallel size для vLLM |
@@ -597,36 +620,39 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 #### Алгоритм `main()`
 
 ```
-1. Настройка логирования (консоль INFO, файл DEBUG в <output_dir>/<name>.log)
-2. Разрешение сида через `resolve_seed(--seed, runtime.seed, default=42)` и настройка воспроизводимости через `configure_reproducibility()`: Python / NumPy / Torch / CUDA, deterministic algorithms, TF32 off
-3. Загрузка конфигов: dataset, model, prompt, runtime
-4. Загрузка датасета с HuggingFace, формирование промптов
-5. Загрузка токенизатора, применение chat template, сохранение `prompt_token_ids`.
-6. Выбор backend-а генерации:
+1. Настройка логирования (консоль INFO/`--log-level`, файл DEBUG в <output_dir>/<name>.log).
+2. Загрузка конфигов: dataset, model, prompt, runtime; dataset-level `model:` overrides обновляют model config.
+3. Разрешение сида через `resolve_seed(--seed, runtime.seed, default=42)`.
+4. Загрузка датасета через `load_configured_dataset()`: Hugging Face Hub или локальный `load_from_disk` артефакт.
+5. Применение `selection` из dataset config, затем `--limit`/runtime `limit`; сохранение `source_indices` и `dataset_selection` metadata.
+6. Формирование промптов из `question_col` и опционального `input_col`; извлечение gold через `parse_gold_answer()`.
+7. Загрузка токенизатора, применение chat template, сохранение `prompt_token_ids`; сортировка примеров по длине промпта для батчей.
+8. Выбор backend-а генерации:
   a. `auto + quantization: 8bit` → Transformers decode + attention/logprobs;
   b. `auto + не 8bit` → vLLM decode + Transformers scoring/attention;
   c. явный `--generation-backend transformers` всегда использует Transformers;
   d. явный `--generation-backend vllm` запрещён для 8-bit, чтобы не получить гибридные метрики.
-7. Если выбран vLLM: фаза 1 decode батчами/чанками:
+9. Если выбран vLLM: фаза 1 decode батчами/чанками:
   a. `SamplingParams(max_tokens, temperature/top_p, seed)`;
   b. сохранение `raw_texts` и generated token ids;
   c. `extract_boxed_content()` → финальный ответ из \boxed{}.
-8. Очистка vLLM/distributed state и CUDA cache.
-9. Загрузка Transformers-модели для generation/scoring/attention:
+10. Очистка vLLM/distributed state и CUDA cache.
+11. Загрузка Transformers-модели для generation/scoring/attention:
   - config.sliding_window=None   (отключает скользящее окно Qwen2)
   - если `enforce_eager: true`: attn_implementation="eager"
   - если включён eager и dtype=float16: torch_dtype → bfloat16, кроме 8-bit bitsandbytes backend
   - BitsAndBytesConfig для 4bit/8bit — если задана квантизация в конфиге
   - device_map="auto"            (авто-распределение по GPU)
-10. Если выбран Transformers backend: `generate_batch(..., collect_attention=True)` генерирует ответы и сразу собирает logprobs/attention той же моделью.
-11. Если выбран vLLM backend: teacher-forced forward по готовым `prompt_ids + generated_token_ids` через `attach_attention_maps()`.
-12. Оперативная проверка exact-match accuracy (INFO-лог).
-13. Сохранение в JSON + .attn.npz.
+12. Перед Transformers-фазой вызывается `configure_reproducibility()`: Python / NumPy / Torch / CUDA, deterministic algorithms, TF32 off.
+13. Если выбран Transformers backend: `generate_batch(..., collect_attention=True)` генерирует ответы и собирает logprobs/attention той же моделью.
+14. Если выбран vLLM backend: teacher-forced forward по готовым `prompt_ids + generated_token_ids` через `attach_attention_maps()`.
+15. Оперативная проверка exact-match accuracy (INFO-лог).
+16. Сохранение в JSON + .attn.npz.
 ```
 
 #### Формат выходных файлов
 
-- **`<output>.json`** — preds, golds, raw_texts, log_likelihoods, all_prompts, all_greedy_tokens, metadata (`model_name`, `dataset`, `seed`, `deterministic_algorithms`, `attention_format`).
+- **`<output>.json`** — `version: 2`, `preds`, `golds`, `raw_texts`, `log_likelihoods`, `all_prompts`, `all_greedy_tokens`, `source_indices`, metadata (`model_name`, `dataset`, `seed`, `deterministic_algorithms`, `attention_format`, `dataset_selection`).
 - **`<output>.attn.npz`** — компактные диагонали attention формы `(1, heads, gen_len)` (sparse: только для примеров с `attention != None`),
   ключи: строковые индексы, плюс `_index` (валидные индексы), `_total` (всего примеров) и `_format`.
 - **`<output>.log`** — полный DEBUG-лог генерации.
@@ -651,7 +677,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--format` | `markdown` | Формат вывода |
 | `--digits` | `4` | Число десятичных знаков |
 | `--output` | `None` | Файл для записи таблицы |
-| `--ue-scores-output` | `None` | Путь к parquet с per-sample UE score |
+| `--ue-scores-output` | рядом с generations: `ue_scores.parquet` | Путь к parquet с per-sample UE score |
 
 `evaluate.py` не принимает `--ue-estimators`: он всегда запускает все доступные оценщики:
 
@@ -670,13 +696,13 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 ```
 1. Разбор аргументов CLI.
-2. Загрузка `generations.json` и, если есть, соседнего `.attn.npz`.
+2. Загрузка `generations.json` и, если есть, соседнего `.attn.npz`; вывод metadata о модели, датасете, seed и dataset selection.
 3. Разрешение сида через `resolve_seed(--seed, metadata.seed, default=42)` и настройка воспроизводимости через `configure_reproducibility()`.
 4. Определение доступных UE-оценщиков:
    - `perplexity`, `maxprob` всегда;
    - `attention_score`, если есть непустой `.attn.npz`;
    - `p_true`, если задан `--model` или `--model-config`.
-5. Для `--p-true-source both` разворачивает `p_true` в `p_true_final` и `p_true_full`.
+5. Для `--p-true-source full` разворачивает `p_true` в `p_true_full`; для `both` — в `p_true_final` и `p_true_full`.
 6. При необходимости загружает whitebox-модель только для P(True).
 7. Формирует `extra_stats` для AttentionScore:
    - `greedy_tokens`;
@@ -688,9 +714,11 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
     - вызывает `compute_uncertainty()`;
     - выбирает подходящий ECE-модуль через `ece_metric_for_ue()`;
     - считает PRR, AUROC и соответствующий ECE.
-12. Сохраняет per-sample UE scores в parquet.
+12. Сохраняет per-sample UE scores в parquet (`--ue-scores-output` или `ue_scores.parquet` рядом с generations).
 13. Формирует и выводит таблицу результатов.
 ```
+
+Parquet с per-sample UE scores содержит поля `model`, `dataset`, `estimator`, `ue_name`, `p_true_source`, `sample_idx`, `ue_score`, `is_finite`, `used_in_metrics`. Для PTrue невалидные `NaN`/`Inf` значения остаются в parquet, но исключаются из агрегированных метрик через `used_in_metrics=false`.
 
 ### Управление памятью GPU
 
@@ -916,7 +944,7 @@ ECE = 0.20×0.07 + 0.15×0.03 + 0.25×0.02 + 0.20×0.02 + 0.20×0.04
 | ECE-вариант | Оценщик UE | Модуль | Когда доступен |
 |---|---|---|---|
 | ECE (Perplexity/MaxProb) | Perplexity, MaxProb | `src/metrics/ece_perplexity.py` | Всегда |
-| ECE (PTrue) | PTrue | `src/metrics/ece_p_true.py` | Если в `evaluate.py` задан `--model` или `--model-config`; в `run_and_evaluate.py` — если выбран `p_true` |
+| ECE (PTrue) | PTrue | `src/metrics/ece_p_true.py` | Если в `evaluate.py` задан `--model` или `--model-config` |
 | ECE (AttentionScore) | AttentionScore | `src/metrics/ece_attention.py` | При наличии `.attn.npz` рядом с `--generations` |
 
 ---
@@ -961,7 +989,7 @@ class SemanticEntropyMetric(MetricModule):
         return {"ECE_SemEntropy": value}
 ```
 
-3. **Всё.** Модуль будет обнаружен автоматически, его столбцы появятся в таблице, а CLI-флаги — в `--help`.
+3. **Всё.** Модуль будет обнаружен автоматически, а его столбцы появятся в таблице, если runner вызывает этот модуль. `add_cli_args()` — только хук: текущий `evaluate.py` его не регистрирует, поэтому новые пользовательские флаги нужно отдельно подключить в `parse_args()`/runner.
 
 ### Убрать метрику
 
@@ -1015,25 +1043,14 @@ python evaluate.py \
   --output results/gsm8k_1_5b_metrics.md
 ```
 
-### Монолитный запуск с PTrue:
-
-```bash
-python run_and_evaluate.py \
-  --dataset gsm8k \
-  --model-config qwen2_5_math_7b \
-  --ue-estimators perplexity,maxprob,attention_score,p_true \
-  --collect-attention \
-  --p-true-source both \
-  --p-true-batch-size 1 \
-  --limit 100
-```
-
 ### Batch-запуск всех моделей и датасетов:
 
 ```bash
 bash scripts/run_all.sh
 bash scripts/run_all.sh --limit 100           # лимит примеров
 bash scripts/run_all.sh --skip-existing       # пропустить готовые JSON
+bash scripts/run_all.sh --generation-backend transformers
+bash scripts/run_all.sh --p-true-batch-size 4
 ```
 
 ### Пример выходной таблицы:

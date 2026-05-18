@@ -10,9 +10,8 @@
 |---|---|---|
 | Генерация | `generate.py` | `generations.json`, `.attn.npz`, `.log` |
 | Оценка сохранённых генераций | `evaluate.py` | таблица метрик, `ue_scores.parquet` |
-| Монолитный запуск | `run_and_evaluate.py` | таблица метрик, `ue_scores.parquet` |
 
-Основной рекомендуемый режим: сначала `generate.py`, затем `evaluate.py`. Так генерации можно переоценивать разными метриками без повторного инференса.
+Основной режим работы: сначала `generate.py`, затем `evaluate.py`. Так генерации можно переоценивать разными метриками без повторного инференса.
 
 ## Структура
 
@@ -24,7 +23,7 @@
 | `src/ue_estimators.py` | Единая обвязка UE-оценщиков |
 | `src/metrics/` | Accuracy/BERTScore/F1, AUROC, PRR, ECE |
 | `scripts/run_all.sh` | Batch-запуск `generate.py` + `evaluate.py` |
-| `scripts/run_eval.sh` | Batch-запуск монолитного `run_and_evaluate.py` |
+| `scripts/translate_datasets.py` | Перевод датасетов в локальные русскоязычные артефакты |
 | `results/<model>/<dataset>/...` | Артефакты экспериментов |
 | `lm-polygraph/` | Submodule с используемыми оценщиками и метриками |
 
@@ -32,9 +31,11 @@
 
 Конфиги лежат в `configs/dataset/` и задают:
 
-- источник Hugging Face: `hf_path`, опционально `hf_config`, `split`;
+- источник Hugging Face: `hf_path`, опционально `hf_config`, `split`, `data_files`, `data_dir`, `trust_remote_code`;
+- локальный источник: `load_from_disk: true` и `disk_path` для артефактов `datasets.save_to_disk`;
 - колонки входа: `question_col`, опционально `input_col`;
 - извлечение эталонного ответа: `gold_col`, `gold_parser`;
+- опциональную выборку: `selection.type: random_subset`, `selection.size`, `selection.preserve_order`;
 - dataset-level overrides для модели, например `max_tokens`.
 
 Поддерживаемые `gold_parser`:
@@ -43,7 +44,9 @@
 - `gsm8k_hash` — извлечь ответ после `####`;
 - `boxed` — извлечь финальный `\boxed{...}` из `gold_col`.
 
-Текущие конфиги включают `gsm8k`, `ru_gsm8k`, `math500`, `ru_math500`, `ru_alpaca`, `omnimath`, `putnam_axiom_v1`, `putnam_axiom_v2`.
+Текущие конфиги включают `gsm8k`, `ru_gsm8k`, `math500`, `ru_math500`, `ru_alpaca`, `omnimath`, `ru_omnimath`, `putnam_axiom_v1`, `putnam_axiom_v2`, `ru_putnam_axiom_v1`, `ru_putnam_axiom_v2`.
+
+Если в конфиге задана `selection`, `generate.py` применяет её до `--limit` и сохраняет исходные индексы в `source_indices`, а параметры выборки — в `metadata.dataset_selection`.
 
 Для Putnam-AXIOM оба конфига используют split `full_eval`; `v1` берёт вопрос из `problem`, `v2` из `original_problem`, а gold answer извлекается из `solution` через `boxed`.
 
@@ -56,7 +59,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash scripts/run_translate_datasets.sh \
   --batch-size 4
 ```
 
-По умолчанию переводятся `putnam_axiom_v1`, `putnam_axiom_v2` и `omnimath` моделью `Qwen/Qwen3.6-27B`. Скрипт сохраняет локальные `datasets.DatasetDict` артефакты в `data/translated/ru_*`, ведёт JSONL-кэш в `data/translated/.cache/` и создаёт/обновляет конфиги `ru_putnam_axiom_v1`, `ru_putnam_axiom_v2`, `ru_omnimath`.
+Wrapper `scripts/run_translate_datasets.sh` сейчас запускает перевод `omnimath` с `--limit 1000` моделью `Qwen/Qwen3.6-27B`. Сам `scripts/translate_datasets.py` умеет переводить `putnam_axiom_v1`, `putnam_axiom_v2` и `omnimath` через `--datasets`. Скрипт сохраняет локальные `datasets.DatasetDict` артефакты в `data/translated/ru_*`, ведёт JSONL-кэш в `data/translated/.cache/` и создаёт/обновляет конфиги `ru_*`, если включён `--write-configs`.
 
 Качество перевода защищается несколькими правилами: LaTeX/формулы временно заменяются плейсхолдерами и восстанавливаются байт-в-байт, непрошедшие проверку поля ретраятся, а единично потерянные плейсхолдеры восстанавливаются по исходному порядку формул. Русские конфиги сохраняют те же `question_col`, `answer_col`, `solution_col`, `gold_col` и `gold_parser`, что и исходные датасеты; отличаются только источник загрузки (`load_from_disk`/`disk_path`) и имя конфига.
 
@@ -91,7 +94,7 @@ python generate.py \
   --output results/qwen2_5_math_1_5b/gsm8k/generations.json
 ```
 
-`generate.py` всегда вызывает `generate_batch(..., collect_attention=True)`. Помимо текста и log-probs сохраняются token ids и `.attn.npz` с компактными attention-диагоналями для AttentionScore, если модель/attention backend их вернули. Сид берётся из `--seed` или runtime-конфига и записывается в metadata выходного JSON.
+В режиме `--generation-backend auto` 8-bit модели генерируются через Transformers, остальные — через двухфазный путь vLLM decode + Transformers scoring/attention. Помимо текста и log-probs сохраняются token ids и `.attn.npz` с компактными attention-диагоналями для AttentionScore, если модель/attention backend их вернули. Сид берётся из `--seed` или runtime-конфига и записывается в metadata выходного JSON.
 
 ### 2. Оценка
 
@@ -107,27 +110,12 @@ python evaluate.py \
 
 `evaluate.py` автоматически считает доступные оценщики: `perplexity`, `maxprob`, `attention_score` при наличии `.attn.npz`, и `p_true`, если указан `--model` или `--model-config`.
 
-### 3. Монолитный запуск
-
-```bash
-python run_and_evaluate.py \
-  --dataset gsm8k \
-  --model-config qwen2_5_math_1_5b \
-  --ue-estimators perplexity,maxprob,attention_score,p_true \
-  --p-true-source both \
-  --p-true-batch-size 1 \
-  --collect-attention \
-  --output results/qwen2_5_math_1_5b/gsm8k/metrics.md
-```
-
-`run_and_evaluate.py` оставлен для сценариев, где нужно сгенерировать и оценить всё в одном процессе. Для воспроизводимых экспериментов удобнее разделённый режим `generate.py` + `evaluate.py`.
-
 ## UE-Оценщики
 
 | Оценщик | Нужна модель во время `evaluate.py` | Данные |
 |---|---|---|
-| `perplexity` | Нет | `greedy_log_likelihoods` из JSON |
-| `maxprob` | Нет | `greedy_log_likelihoods` из JSON |
+| `perplexity` | Нет | `log_likelihoods` из JSON |
+| `maxprob` | Нет | `log_likelihoods` из JSON |
 | `attention_score` | Нет | `.attn.npz` рядом с JSON |
 | `p_true` | Да | Загружает whitebox-модель и использует `PromptCalculator` |
 
@@ -151,11 +139,11 @@ python run_and_evaluate.py \
 
 | Файл | Содержимое |
 |---|---|
-| `generations.json` | `preds`, `golds`, `raw_texts`, `log_likelihoods`, `all_prompts`, `all_greedy_tokens`, metadata (`seed`, `deterministic_algorithms`, `attention_format`) |
+| `generations.json` | `version`, `preds`, `golds`, `raw_texts`, `log_likelihoods`, `all_prompts`, `all_greedy_tokens`, `source_indices`, metadata (`seed`, `deterministic_algorithms`, `attention_format`, `dataset_selection`) |
 | `generations.attn.npz` | Компактные attention-диагонали по валидным примерам, `_index`, `_total`, `_format` |
 | `generations.log` | DEBUG-лог генерации |
 | `metrics.md` или stdout | Итоговая таблица метрик |
-| `ue_scores.parquet` | Per-sample UE scores, `is_finite`, `used_in_metrics`, metadata |
+| `ue_scores.parquet` | Per-sample UE scores: `model`, `dataset`, `estimator`, `ue_name`, `p_true_source`, `sample_idx`, `ue_score`, `is_finite`, `used_in_metrics` |
 
 ## Замечания
 
