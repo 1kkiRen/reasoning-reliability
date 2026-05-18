@@ -5,7 +5,7 @@
     "dockerfile": "Dockerfile",
     "args": {}
   },
-  "runArgs": ["--gpus=all", "--memory=500g"],
+  "runArgs": ["--gpus=all"],
   "customizations": {
     "vscode": {
       "extensions": [

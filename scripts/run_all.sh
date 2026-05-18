@@ -1,4 +1,3 @@
-#!/usr/bin/env bash
 # Запускает generate.py + evaluate.py для всех моделей на всех датасетах.
 #
 # Использование:
@@ -7,6 +6,7 @@
 #   bash scripts/run_all.sh --results-dir /data/results
 #   bash scripts/run_all.sh --skip-existing       # пропустить уже готовые JSON
 #   bash scripts/run_all.sh --p-true-batch-size 4 # микробатч для P_true в evaluate.py
+#   bash scripts/run_all.sh --generation-backend transformers
 #
 # Результаты сохраняются в:
 #   <results_dir>/<model>/<dataset>/generations.json
@@ -19,24 +19,24 @@ export HF_HOME="/workspace/.cache/huggingface"
 # ── конфигурация ────────────────────────────────────────────────────────────
 MODELS=(
     # Qwen Math
-    qwen2_5_math_1_5b
+    # qwen2_5_math_1_5b
     qwen2_5_math_1_5b_4bit
-    qwen2_5_math_7b
-    qwen2_5_math_7b_4bit
+    # qwen2_5_math_7b
+    # qwen2_5_math_7b_4bit
 
-    # Qwen Instruct
-    qwen2_5_1_5b_instruct
-    qwen2_5_7b_instruct
+    # # Qwen Instruct
+    # qwen2_5_1_5b_instruct
+    # qwen2_5_7b_instruct
 
-    # Mistral Math
-    mathstral_7b_v0_1
+    # # Mistral Math
+    # mathstral_7b_v0_1
 
-    # Llemma
-    llemma_7b
+    # # Llemma
+    # llemma_7b
 
-    # 8bit
-    qwen2_5_math_1_5b_8bit
-    qwen2_5_math_7b_8bit
+    # # 8bit
+    # qwen2_5_math_1_5b_8bit
+    # qwen2_5_math_7b_8bit
 )
 
 DATASETS=(
@@ -58,6 +58,7 @@ DATASETS=(
 RESULTS_DIR="results"
 LIMIT_ARGS=""
 P_TRUE_BATCH_ARGS=""
+GENERATION_BACKEND_ARGS=""
 SKIP_EXISTING=0
 
 # ── разбор аргументов ────────────────────────────────────────────────────────
@@ -79,9 +80,22 @@ while [[ $# -gt 0 ]]; do
             P_TRUE_BATCH_ARGS="--p-true-batch-size $2"
             shift 2
             ;;
+        --generation-backend)
+            case "$2" in
+                auto|vllm|transformers)
+                    GENERATION_BACKEND_ARGS="--generation-backend $2"
+                    shift 2
+                    ;;
+                *)
+                    echo "Некорректный backend генерации: $2" >&2
+                    echo "Допустимые значения: auto, vllm, transformers" >&2
+                    exit 1
+                    ;;
+            esac
+            ;;
         *)
             echo "Неизвестный аргумент: $1" >&2
-            echo "Использование: $0 [--limit N] [--results-dir DIR] [--skip-existing] [--p-true-batch-size N]" >&2
+            echo "Использование: $0 [--limit N] [--results-dir DIR] [--skip-existing] [--p-true-batch-size N] [--generation-backend auto|vllm|transformers]" >&2
             exit 1
             ;;
     esac
@@ -107,6 +121,7 @@ log "Начало: ${#MODELS[@]} моделей * ${#DATASETS[@]} датасет
 log "Результаты: ${RESULTS_DIR}/"
 [[ -n "$LIMIT_ARGS" ]] && log "Лимит примеров: ${LIMIT_ARGS}"
 [[ -n "$P_TRUE_BATCH_ARGS" ]] && log "Параметр P_true: ${P_TRUE_BATCH_ARGS}"
+[[ -n "$GENERATION_BACKEND_ARGS" ]] && log "Backend генерации: ${GENERATION_BACKEND_ARGS}"
 echo
 
 for MODEL in "${MODELS[@]}"; do
@@ -145,6 +160,7 @@ for MODEL in "${MODELS[@]}"; do
                     --model-config "${MODEL}" \
                     --prompt-config "${PROMPT_CONFIG}" \
                     --output "${GEN_FILE}" \
+                    ${GENERATION_BACKEND_ARGS} \
                     ${LIMIT_ARGS}; then
                 log "  Генерация завершена за $(elapsed_fmt $(( SECONDS - GEN_START )))"
             else

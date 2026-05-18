@@ -11,20 +11,34 @@ RUN useradd -m -s /bin/bash vscode \
 
 WORKDIR /workspace
 
-RUN pip install --upgrade pip
-RUN pip install --no-cache-dir pandas tqdm gpustat
+# Keep the CUDA/PyTorch stack from the vLLM base image intact. vLLM ships
+# binary extensions compiled against exact torch/torchaudio/torchvision wheels;
+# replacing them later can produce undefined-symbol import failures.
+RUN python3 - <<'PY' > /tmp/vllm-torch-constraints.txt
+import importlib.metadata as metadata
+
+for package in ("torch", "torchaudio", "torchvision"):
+    try:
+        print(f"{package}=={metadata.version(package)}")
+    except metadata.PackageNotFoundError:
+        pass
+PY
+
+COPY .devcontainer/install_unsatisfied_requirements.py /usr/local/bin/install-unsatisfied-requirements
+RUN chmod +x /usr/local/bin/install-unsatisfied-requirements
+
+RUN printf '%s\n' pandas tqdm gpustat > /tmp/devcontainer-extra-requirements.txt
 
 # Copy optional requirements files and install Python dependencies if present.
 COPY .devcontainer/requirements-dev.txt /tmp/requirements-dev.txt
 COPY lm-polygraph/requirements.txt /tmp/lm-polygraph-requirements.txt
-RUN if [ -f /tmp/requirements-dev.txt ]; then pip install --no-cache-dir --break-system-packages --ignore-installed -r /tmp/requirements-dev.txt; fi
-RUN if [ -f /tmp/lm-polygraph-requirements.txt ]; then pip install --no-cache-dir --break-system-packages --ignore-installed -r /tmp/lm-polygraph-requirements.txt; fi
+RUN python3 /usr/local/bin/install-unsatisfied-requirements \
+    /tmp/devcontainer-extra-requirements.txt \
+    /tmp/requirements-dev.txt \
+    /tmp/lm-polygraph-requirements.txt
 
 # Enable ipywidgets extension (server-side) and labextension if available
-RUN python -m ipykernel install --sys-prefix || true \
-    && jupyter nbextension enable --py widgetsnbextension --sys-prefix || true \
-    && jupyter labextension install @jupyter-widgets/jupyterlab-manager --no-build || true \
-    && jupyter lab build --minimize=False || true
+RUN python3 -m ipykernel install --sys-prefix || true
 
 # Jupyter port
 EXPOSE 8888
