@@ -74,6 +74,17 @@ ALL_ESTIMATORS: List[str] = [
 ]
 
 
+def _write_progress(progress_file: Optional[str], progress: float, message: str) -> None:
+    """Записывает progress/message в JSON-файл для UI платформы. Best-effort, no-op если path не задан."""
+    if not progress_file:
+        return
+    try:
+        payload = {"progress": round(max(0.0, min(100.0, progress)), 2), "message": str(message)[:500]}
+        Path(progress_file).write_text(json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        pass
+
+
 def _expand_estimators_for_p_true_source(
     estimators: List[str],
     p_true_source: str,
@@ -336,6 +347,10 @@ def parse_args() -> argparse.Namespace:
         metavar="FILE",
         help="Путь для parquet с покомпонентными UE-оценками (по умолчанию рядом с generations).",
     )
+    p.add_argument(
+        "--progress-file", default=None, metavar="FILE",
+        help="Опц. путь к JSON-файлу для записи прогресса (для UI платформы).",
+    )
 
     p.add_argument(
         "--seed",
@@ -351,6 +366,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+
+    import logging
+    from service.platform_logging import configure, get_logger
+    configure(level=logging.INFO)
+    log = get_logger("evaluate")
+
+    _write_progress(args.progress_file, 60.0, "Loading generations and preparing evaluation...")
 
     # -- загрузка генераций --
     gen_data = load_generations(args.generations)
@@ -509,7 +531,7 @@ def main() -> None:
     n_used_list: List[int] = []
     ue_score_rows: List[Dict[str, Any]] = []
 
-    for ue_name in estimators:
+    for ue_idx, ue_name in enumerate(estimators):
         ctx = copy.copy(base_ctx)
         ctx.stats = dict(base_ctx.stats)
         ctx.uncertainty = None
@@ -517,6 +539,9 @@ def main() -> None:
         ctx_for_metrics = ctx
         n_used = len(preds)
         used_mask_for_export: Optional[np.ndarray] = None
+
+        _write_progress(args.progress_file, 65.0 + 25.0 * ue_idx / max(len(estimators), 1),
+                        f"Evaluating UE: {ue_name} ({ue_idx + 1}/{len(estimators)})")
 
         try:
             t_ue = time.perf_counter()
@@ -659,6 +684,22 @@ def main() -> None:
     else:
         print(table)
 
+    _write_progress(args.progress_file, 95.0, "Evaluation complete. Saving results...")
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 1
+        import logging as _logging
+        _logging.getLogger("evaluate").error("evaluate.main.failed", extra={"attributes": {"error.code": rc, "error.type": "SystemExit"}})
+        raise
+    except BaseException as e:
+        import traceback as _tb
+        import logging as _logging
+        _logging.getLogger("evaluate").error(
+            "evaluate.main.exception",
+            extra={"attributes": {"error.type": type(e).__name__, "error.message": str(e)[:500], "traceback": _tb.format_exc()[:2000]}},
+        )
+        raise

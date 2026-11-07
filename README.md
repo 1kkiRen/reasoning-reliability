@@ -152,3 +152,66 @@ python evaluate.py \
 - Безопасное значение `--p-true-batch-size` по умолчанию: `1`.
 - Если `.attn.npz` отсутствует или пустой, `attention_score` пропускается.
 - `evaluate.py` по умолчанию использует `seed` из metadata файла генераций; `--seed` позволяет переопределить его для детерминированной оценки и `P(True)`.
+
+
+## Gemma 4 и запуск на gpu15
+
+Расчётный код синхронизирован с интегрированным компонентом 1.0.29:
+`generate.py`, `evaluate.py`, `src/`, `configs/`, журналирование и локальный
+lm-polygraph. 7 ноября 2026 года SHA-256 всех 224 общих файлов совпали с
+файлами собранного образа `reasoning-reliability:v1.0.29-vllm`.
+Платформенные entrypoint-обёртки и манифесты остаются в `package/`.
+
+Конфигурация `gemma4_26b_a4b_it` использует
+`google/gemma-4-26B-A4B-it` в BF16, контекст vLLM 8192 токена и текстовые
+входы. Для attention поддерживается вложенный декодер Gemma 4.
+`gemma_math` задаёт пошаговое решение с финальным ответом в `\boxed{}`.
+
+Внешний submodule lm-polygraph использует локальный патч из компонента:
+импорты необязательных sentence-transformers доступны только при установке
+этой зависимости. После свежего клонирования подготовьте submodule один раз:
+
+```bash
+git submodule update --init --recursive
+git -C lm-polygraph apply ../patches/lm-polygraph-optional-dependencies.patch
+```
+
+В текущем рабочем каталоге и на gpu15 патч уже применён.
+
+Для отдельного Python 3.12 venv:
+
+```bash
+python3 -m venv .venv-gemma4
+.venv-gemma4/bin/python -m pip install -r requirements-gpu.txt
+CUDA_VISIBLE_DEVICES=2 HF_HOME=/models/hf_cache \
+  bash scripts/run_gemma4_gsm8k.sh
+```
+
+На gpu15 отсутствуют системные заголовки Python. Для Triton пакет
+`libpython3.12-dev` извлечён без установки в `.venv-gemma4/dev-headers`;
+скрипт автоматически добавляет эти заголовки в `CPATH`. На другом сервере
+нужны заголовки, соответствующие Python выбранного venv. Компилятор CUDA
+13 устанавливается в venv через pip; скрипт задаёт `CUDA_HOME` для
+FlashInfer из `site-packages/nvidia/cu13`.
+
+Номер GPU выбирайте по текущей занятости. На gpu15 проект находится в
+`/cephfs/home/ikkiren/reasoning-reliability`. Модель должна уже находиться
+в Hugging Face-кэше `/models/hf_cache/hub`; скрипт проверяет её локальный
+снимок и фиксирует ревизию в `environment.json`.
+
+Скрипт запускает полный test split GSM8K (1319 задач), seed 42, greedy
+генерацию до 512 новых токенов, затем perplexity, maxprob, AttentionScore,
+P(True) для финального ответа и полного решения. В таблице сохраняются
+Accuracy, AUROC, PRR и ECE. Эти параметры соответствуют конфигурации
+компонента; ответы, не завершённые за 512 токенов, могут ухудшить accuracy.
+
+Артефакты создаются в отдельном каталоге
+`results/gemma4_26b_a4b_it/gsm8k/<UTC timestamp>/`. Кроме генераций,
+attention и метрик сохраняются `run.log`, `progress.json`, версии пакетов,
+время старта/окончания и `exit_code`. После оценки скрипт проверяет
+полноту attention и конечность всех пяти UE-оценок. Для фонового запуска:
+
+```bash
+CUDA_VISIBLE_DEVICES=2 HF_HOME=/models/hf_cache \
+  nohup bash scripts/run_gemma4_gsm8k.sh > launch.log 2>&1 < /dev/null &
+```

@@ -1,0 +1,54 @@
+diff --git a/src/lm_polygraph/generation_metrics/__init__.py b/src/lm_polygraph/generation_metrics/__init__.py
+--- a/src/lm_polygraph/generation_metrics/__init__.py
++++ b/src/lm_polygraph/generation_metrics/__init__.py
+@@ -12,6 +12,9 @@
+ from .alignscore import AlignScore
+ from .openai_fact_check import OpenAIFactCheck
+ from .bert_score import BertScoreMetric
+-from .sbert import SbertMetric
++try:
++    from .sbert import SbertMetric
++except ImportError:
++    SbertMetric = None
+ from .aggregated_metric import AggregatedMetric
+ from .preprocess_output_target import PreprocessOutputTarget
+diff --git a/src/lm_polygraph/stat_calculators/__init__.py b/src/lm_polygraph/stat_calculators/__init__.py
+--- a/src/lm_polygraph/stat_calculators/__init__.py
++++ b/src/lm_polygraph/stat_calculators/__init__.py
+@@ -12,9 +12,12 @@
+ from .greedy_visual_probs import GreedyProbsVisualCalculator
+ from .sample_visual import SamplingGenerationVisualCalculator
+ from .greedy_lm_visual_probs import GreedyLMProbsVisualCalculator
+-from .cross_encoder_visual_similarity import (
+-    CrossEncoderSimilarityMatrixVisualCalculator,
+-)
++try:
++    from .cross_encoder_visual_similarity import (
++        CrossEncoderSimilarityMatrixVisualCalculator,
++    )
++except ImportError:
++    pass
+ from .prompt_visual import (
+     PromptVisualCalculator,
+     SamplingPromptVisualCalculator,
+@@ -53,10 +56,16 @@
+     GreedySemanticMatrixCalculator,
+     ConcatGreedySemanticMatrixCalculator,
+ )
+-from .cross_encoder_similarity import CrossEncoderSimilarityMatrixCalculator
+-from .greedy_cross_encoder_similarity import (
+-    GreedyCrossEncoderSimilarityMatrixCalculator,
+-)
++try:
++    from .cross_encoder_similarity import CrossEncoderSimilarityMatrixCalculator
++except ImportError:
++    pass
++try:
++    from .greedy_cross_encoder_similarity import (
++        GreedyCrossEncoderSimilarityMatrixCalculator,
++    )
++except ImportError:
++    pass
+ from .extract_claims import ClaimsExtractor
+ from .infer_causal_lm_calculator import InferCausalLMCalculator
+ from .semantic_classes import SemanticClassesCalculator

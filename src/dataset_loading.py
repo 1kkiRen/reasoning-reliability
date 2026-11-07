@@ -36,8 +36,48 @@ def load_configured_dataset(ds_cfg: Dict[str, Any]) -> Dataset:
     Configs can point either to a Hugging Face dataset via ``hf_path`` or to a
     local ``datasets.save_to_disk`` artifact via ``load_from_disk: true`` and
     ``disk_path``. The returned object is always one concrete split.
+
+    Platform override: if env var ``INPUT_IN_DATASET`` points to an existing
+    directory, the loader forces ``load_from_disk`` mode regardless of
+    ``ds_cfg`` — used when the platform delivers a pre-saved dataset artifact.
     """
+    import os
+
     split = ds_cfg.get("split")
+
+    platform_disk_path = os.environ.get("INPUT_IN_DATASET", "").strip()
+    if platform_disk_path and os.path.isdir(platform_disk_path):
+        dataset = load_from_disk(platform_disk_path)
+        if isinstance(dataset, DatasetDict):
+            if not split:
+                raise ValueError("DatasetDict config must define split.")
+            if split not in dataset:
+                available = sorted(dataset.keys())
+                raise KeyError(
+                    f"Split '{split}' not found in {platform_disk_path}. "
+                    f"Available: {available}"
+                )
+            return dataset[split]
+        return dataset
+
+    if platform_disk_path and os.path.isfile(platform_disk_path):
+        suffix = Path(platform_disk_path).suffix.lower()
+        if suffix in {".json", ".jsonl"}:
+            dataset = cast(
+                Dataset,
+                load_dataset("json", data_files=platform_disk_path, split="train"),
+            )
+            return dataset
+        if suffix == ".csv":
+            dataset = cast(
+                Dataset,
+                load_dataset("csv", data_files=platform_disk_path, split="train"),
+            )
+            return dataset
+        raise ValueError(
+            f"INPUT_IN_DATASET points to unsupported file type: {suffix} "
+            f"(expected .json, .jsonl or .csv)"
+        )
 
     if ds_cfg.get("load_from_disk"):
         disk_path = ds_cfg.get("disk_path") or ds_cfg.get("hf_path")

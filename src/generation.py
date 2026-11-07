@@ -46,6 +46,7 @@ def _nested_getattr(obj: Any, names: Tuple[str, ...]) -> Any:
 def _decoder_layers(model: Any) -> Any:
     for path in (
         ("model", "layers"),
+        ("model", "language_model", "layers"),
         ("model", "decoder", "layers"),
         ("transformer", "h"),
         ("gpt_neox", "layers"),

@@ -47,6 +47,17 @@ from src.generation import BatchResult, attach_attention_maps, generate_batch, r
 from src.reproducibility import DEFAULT_SEED, configure_reproducibility, resolve_seed
 
 
+def _write_progress(progress_file: Optional[str], progress: float, message: str) -> None:
+    """Записывает progress/message в JSON-файл для UI платформы. Best-effort, no-op если path не задан."""
+    if not progress_file:
+        return
+    try:
+        payload = {"progress": round(max(0.0, min(100.0, progress)), 2), "message": str(message)[:500]}
+        Path(progress_file).write_text(json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        pass
+
+
 def _is_oom(exc: BaseException) -> bool:
     """True если исключение является CUDA Out-of-Memory."""
     if isinstance(exc, torch.cuda.OutOfMemoryError):
@@ -249,6 +260,7 @@ def _generate_with_vllm(
     vllm_tensor_parallel_size: Optional[int],
     vllm_gpu_memory_utilization: Optional[float],
     vllm_max_model_len: Optional[int],
+    progress_file: Optional[str] = None,
 ) -> List[BatchResult]:
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     try:
@@ -282,8 +294,11 @@ def _generate_with_vllm(
         "gpu_memory_utilization": gpu_memory_utilization,
         "seed": seed,
     }
-    if vllm_max_model_len:
-        llm_kwargs["max_model_len"] = vllm_max_model_len
+    max_model_len = vllm_max_model_len or model_cfg.get("vllm_max_model_len")
+    if max_model_len:
+        llm_kwargs["max_model_len"] = int(max_model_len)
+    if model_cfg.get("limit_mm_per_prompt") is not None:
+        llm_kwargs["limit_mm_per_prompt"] = dict(model_cfg["limit_mm_per_prompt"])
     llm_kwargs.update(_vllm_quantization_kwargs(model_cfg, dtype))
 
     logging.info(
@@ -307,6 +322,7 @@ def _generate_with_vllm(
     results: List[BatchResult] = [BatchResult(text="", log_probs=[], token_ids=[]) for _ in formatted_prompts]
     pbar = tqdm(total=len(formatted_prompts), desc="vLLM generation")
     global_batch_idx = 0
+    total_batches = max(1, (len(sorted_indices) + request_batch_size - 1) // request_batch_size)
     try:
         for start in range(0, len(sorted_indices), request_batch_size):
             end = min(start + request_batch_size, len(sorted_indices))
@@ -337,6 +353,8 @@ def _generate_with_vllm(
                 elapsed / max(len(batch_prompts), 1),
             )
             pbar.update(len(batch_prompts))
+            _write_progress(progress_file, 10.0 + 45.0 * (pbar.n / max(pbar.total, 1)),
+                            f"Generating: batch {global_batch_idx}/{total_batches}")
     finally:
         pbar.close()
         del llm
@@ -360,6 +378,7 @@ def _generate_with_transformers(
     dtype: str,
     seed: int,
     batch_size: int,
+    progress_file: Optional[str] = None,
 ) -> List[BatchResult]:
     configure_reproducibility(seed)
     logging.info("Transformers seed/determinism configured: %d. deterministic_algorithms=True", seed)
@@ -454,6 +473,8 @@ def _generate_with_transformers(
                 elapsed / max(len(batch_indices), 1),
             )
             pbar.update(len(batch_results))
+            _write_progress(progress_file, 10.0 + 45.0 * (pbar.n / max(pbar.total, 1)),
+                            f"Transformers gen: batch {global_batch_idx}")
             offset = end
     finally:
         pbar.close()
@@ -606,6 +627,10 @@ def parse_args() -> argparse.Namespace:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Уровень логирования.",
     )
+    p.add_argument(
+        "--progress-file", default=None, metavar="FILE",
+        help="Опц. путь к JSON-файлу для записи прогресса (для UI платформы).",
+    )
 
     # -- выход --
     p.add_argument(
@@ -621,28 +646,20 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    # ── настройка логирования: консоль — INFO+, файл — DEBUG+ ────────────────
-    log_fmt_console = logging.Formatter(
-        "%(asctime)s [%(levelname)-8s] %(message)s", datefmt="%H:%M:%S"
-    )
-    log_fmt_file = logging.Formatter(
-        "%(asctime)s [%(levelname)-8s] %(name)s: %(message)s", datefmt="%H:%M:%S"
-    )
+    from service.platform_logging import configure, _PlatformLogFormatter
 
-    console_handler = logging.StreamHandler(sys.stderr)
-    console_handler.setLevel(getattr(logging, args.log_level))
-    console_handler.setFormatter(log_fmt_console)
+    configure(level=getattr(logging, args.log_level))
 
     log_file = Path(args.output).with_suffix(".log")
     log_file.parent.mkdir(parents=True, exist_ok=True)
     file_handler = logging.FileHandler(log_file, encoding="utf-8")
     file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(log_fmt_file)
-
-    logging.root.setLevel(logging.DEBUG)  # root перехватывает всё, раздают хендлеры
-    logging.root.addHandler(console_handler)
+    file_handler.setFormatter(_PlatformLogFormatter())
     logging.root.addHandler(file_handler)
-    logging.info("Лог записывается в %s", log_file)
+    logging.root.setLevel(logging.DEBUG)
+    logging.info("log_file", extra={"attributes": {"path": str(log_file)}})
+
+    _write_progress(args.progress_file, 5.0, f"Starting generation: {args.dataset} / {args.model_config}")
 
     # -- конфиги --
     ds_cfg, ds_model_overrides = load_dataset_config(args.dataset)
@@ -742,6 +759,7 @@ def main() -> None:
             dtype=dtype,
             seed=seed,
             batch_size=max_batch_size,
+            progress_file=args.progress_file,
         )
         logging.info("Transformers generation+attention завершены: %.2fs", time.perf_counter() - t_gen_start)
         preds: List[str] = [extract_boxed_content(br.text) or "" for br in generation_results]
@@ -768,6 +786,7 @@ def main() -> None:
             vllm_tensor_parallel_size=args.vllm_tensor_parallel_size,
             vllm_gpu_memory_utilization=args.vllm_gpu_memory_utilization,
             vllm_max_model_len=args.vllm_max_model_len,
+            progress_file=args.progress_file,
         )
         logging.info("PHASE 1/2 завершена: %.2fs", time.perf_counter() - t_gen_start)
 
@@ -821,6 +840,8 @@ def main() -> None:
                     elapsed / max(len(batch_indices), 1),
                 )
                 pbar.update(len(batch_indices))
+                _write_progress(args.progress_file, 10.0 + 45.0 * (pbar.n / max(pbar.total, 1)),
+                                f"Scoring: {pbar.n}/{pbar.total}")
         finally:
             pbar.close()
             del model
@@ -855,4 +876,17 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 1
+        logging.error("generate.main.failed", extra={"attributes": {"error.code": rc, "error.type": "SystemExit"}})
+        raise
+    except BaseException as e:
+        import traceback
+        tb = traceback.format_exc()
+        logging.error(
+            "generate.main.exception",
+            extra={"attributes": {"error.type": type(e).__name__, "error.message": str(e)[:500], "traceback": tb[:2000]}},
+        )
+        raise

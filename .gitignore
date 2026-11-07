@@ -15,3 +15,7 @@ data/
 *.log
 *npz
 .cache
+
+.venv-*/
+.backups/
+/source-manifest.json

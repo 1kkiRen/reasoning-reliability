@@ -1,0 +1,15 @@
+name: "google/gemma-4-26B-A4B-it"
+max_tokens: 512
+temperature: 0.6
+top_p: 0.95
+top_logprobs: 20
+do_sample: false
+dtype: "bfloat16"
+gpu_memory_utilization: 0.90
+tensor_parallel_size: 1
+enforce_eager: true
+# This component evaluates text tasks; avoid reserving vision encoder/KV memory.
+vllm_max_model_len: 8192
+limit_mm_per_prompt:
+  image: 0
+  video: 0

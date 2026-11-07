@@ -1,0 +1,26 @@
+# Core inference versions used by the integrated component 1.0.29.
+torch==2.11.0
+transformers==5.12.1
+vllm==0.24.0
+# Keep compiler, CRT, NVVM and headers consistent with torch's CUDA 13.0.
+cuda-toolkit[nvcc,crt,nvvm,cccl]==13.0.2
+accelerate
+datasets
+pyarrow
+pandas
+numpy
+scipy
+scikit-learn
+PyYAML
+tqdm
+sentencepiece
+openai
+hydra-core
+nltk
+rouge-score
+sacrebleu
+einops
+diskcache
+boostedprob
+absl-py
+pytest
