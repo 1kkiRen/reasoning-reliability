@@ -49,6 +49,8 @@ _ALIASES: Dict[str, str] = {
     "ptrue_full_solution": P_TRUE_FULL,
     "attention_score": "attention_score",
     "attn": "attention_score",
+    "answer_length": "answer_length",
+    "length": "answer_length",
 }
 
 
@@ -74,6 +76,8 @@ def ece_metric_for_ue(ue_name: str) -> str:
     Возвращает имя ECE-модуля, который должен быть активен для выбранного UE.
     """
     name = normalize_ue_name(ue_name)
+    if name == "answer_length":
+        return ""  # длина не вероятность, ECE не считаем
     if name in _P_TRUE_NAMES:
         return "ece_p_true"
     if name == "attention_score":
@@ -202,6 +206,12 @@ def compute_uncertainty(
         ctx.uncertainty = est(ctx.stats)
         ctx.uncertainty_name = str(est)
         return estimator_label
+
+    if name == "answer_length":
+        # Базовая линия: оценщик полезен, если обходит число токенов ответа.
+        ctx.uncertainty = np.array([len(x) for x in ctx.log_likelihoods], dtype=np.float64)
+        ctx.uncertainty_name = "AnswerLength"
+        return "AnswerLength"
 
     if name == "attention_score":
         required = {"greedy_tokens", "forwardpass_attention_weights"}

@@ -1,5 +1,5 @@
 """
-Метрика качества: accuracy, BERTScore или F1 + оценка неопределённости по перплексии.
+Метрика качества: accuracy, BERTScore, F1 или сверка math + оценка неопределённости по перплексии.
 
 Этот модуль выполняется с *приоритетом 0*, так как все остальные метрики
 зависят от оценок качества и неопределённости, которые он записывает в :class:`MetricContext`.
@@ -17,6 +17,8 @@ import src.polygraph_setup
 
 from lm_polygraph.estimators.perplexity import Perplexity
 from lm_polygraph.generation_metrics.accuracy import AccuracyMetric
+
+from src.math_equivalence import is_equivalent
 
 from .base import MetricContext, MetricModule
 
@@ -107,10 +109,15 @@ class QualityMetric(MetricModule):
         # точность
         acc_metric = AccuracyMetric()
         acc_scores = acc_metric(ctx.stats, ctx.golds)
+        if ctx.quality_metric_name == "math":
+            # exact match считает ошибкой "5/9" против "\frac{5}{9}"
+            acc_scores = np.array(
+                [float(is_equivalent(p, g)) for p, g in zip(ctx.preds, ctx.golds)]
+            )
         ctx.accuracy_scores = acc_scores
         ctx.accuracy = float(np.mean(acc_scores))
 
-        # качество (accuracy, bertscore или f1)
+        # качество (accuracy, math, bertscore или f1)
         if ctx.quality_metric_name == "bertscore":
             assert ctx.bert_scorer is not None
             quality = np.clip(ctx.bert_scorer(ctx.stats, ctx.golds), 0.0, 1.0)

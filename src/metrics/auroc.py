@@ -26,7 +26,7 @@ class AUROCMetric(MetricModule):
 
     @property
     def columns(self) -> List[str]:
-        return ["AUROC"]
+        return ["AUROC", "AUROC_low", "AUROC_high"]
 
     def add_cli_args(self, parser) -> None:
         parser.add_argument(
@@ -54,4 +54,25 @@ class AUROCMetric(MetricModule):
             logger.warning("AUROC computation failed: %s", exc)
             val = None
 
-        return {"AUROC": val}
+        n_boot = int(getattr(ctx.args, "auroc_bootstrap", 0) or 0)
+        if val is None or n_boot <= 0:
+            return {"AUROC": val}
+        low, high = self._bootstrap_ci(ctx.uncertainty, binary, n_boot)
+        return {"AUROC": val, "AUROC_low": low, "AUROC_high": high}
+
+    @staticmethod
+    def _bootstrap_ci(uncertainty: np.ndarray, binary: np.ndarray, n_boot: int):
+        """95%-интервал AUROC по бутстрэпу примеров."""
+        rng = np.random.default_rng(0)
+        ue = -np.asarray(uncertainty, dtype=np.float64)
+        target = np.asarray(binary, dtype=np.float64)
+        values = []
+        for _ in range(n_boot):
+            idx = rng.integers(0, len(target), len(target))
+            if target[idx].min() == target[idx].max():
+                continue
+            values.append(float(ROCAUC()(ue[idx].tolist(), target[idx].tolist())))
+        if not values:
+            return None, None
+        low, high = np.percentile(values, [2.5, 97.5])
+        return float(low), float(high)
