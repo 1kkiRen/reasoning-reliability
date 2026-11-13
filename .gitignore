@@ -19,3 +19,7 @@ data/
 .venv-*/
 .backups/
 /source-manifest.json
+
+# Local integration export and model scratch files
+/package/
+/scratch/

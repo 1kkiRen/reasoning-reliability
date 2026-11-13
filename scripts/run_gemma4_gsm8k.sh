@@ -84,7 +84,7 @@ with np.load(out / 'generations.attn.npz') as attn:
     assert len(attn['_index']) == 1319, 'Incomplete attention scores'
 table = pq.read_table(out / 'ue_scores.parquet')
 rows = table.to_pylist()
-expected = {'perplexity', 'maxprob', 'attention_score', 'p_true_final', 'p_true_full'}
+expected = {'perplexity', 'maxprob', 'attention_score', 'p_true_final', 'p_true_full', 'answer_length'}
 assert {row['ue_name'] for row in rows} == expected
 assert len(rows) == 1319 * len(expected)
 assert all(row['is_finite'] and row['used_in_metrics'] for row in rows), 'Invalid UE values'

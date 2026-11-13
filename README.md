@@ -8,7 +8,7 @@
 
 | Этап | Скрипт | Выход |
 |---|---|---|
-| Генерация | `generate.py` | `generations.json`, `.attn.npz`, `.log` |
+| Генерация | `generate.py` | `generations.json`, `.attn.npz`, `.log`, `.inputs.json/.md` |
 | Оценка сохранённых генераций | `evaluate.py` | таблица метрик, `ue_scores.parquet` |
 
 Основной режим работы: сначала `generate.py`, затем `evaluate.py`. Так генерации можно переоценивать разными метриками без повторного инференса.
@@ -151,6 +151,12 @@ python evaluate.py \
 | `generations.log` | DEBUG-лог генерации |
 | `metrics.md` или stdout | Итоговая таблица метрик |
 | `ue_scores.parquet` | Per-sample UE scores: `model`, `dataset`, `estimator`, `ue_name`, `p_true_source`, `sample_idx`, `ue_score`, `is_finite`, `used_in_metrics` |
+
+## Входная выборка рядом с результатами
+
+Как и в интеграционном компоненте 1.0.30, `generate.py` сохраняет выбранные задачи до загрузки токенизатора и модели. Для `--output results/run/generations.json` создаются `generations.inputs.json` (исходные строки, эталоны, промпты и индексы) и `generations.inputs.md` (читаемые вопросы и ответы). В снимок попадает выборка после `selection` и `--limit`, в порядке итоговых генераций; промпты записываются до chat template. Поэтому снимок может существовать даже при последующей ошибке загрузки модели. Сам `package/` остаётся локальным и не включается в Git.
+
+Оценка в текущей `main` дополнительно включает PR №15: `math`, фильтр пустых ответов, `AnswerLength` и bootstrap AUROC. Платформенные обёртки и манифесты пакета для обычного запуска CLI не нужны.
 
 ## Замечания
 

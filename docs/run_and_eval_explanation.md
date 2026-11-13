@@ -58,6 +58,7 @@ src/                         ← основной пакет библиотек�
   dataset_loading.py         ← загрузка HF/local datasets по YAML-конфигу
   dataset_selection.py       ← deterministic subset/limit + metadata/source_indices
   answer_utils.py            ← extract_boxed_content(), parse_gold_answer()
+  input_snapshot.py          ← снимки выбранных входов до загрузки модели
   math_equivalence.py        ← нормализация и сравнение математических ответов через SymPy
   attention_score_compat.py  ← AttentionScore для полного и компактного attention-формата
   formatting.py              ← render_markdown(), render_latex(), fmt()
@@ -628,7 +629,7 @@ $$\mathrm{PRR}_{norm}=\frac{\mathrm{PRR}-\mathrm{PRR}_{random}}{\mathrm{PRR}_{or
 3. Разрешение сида через `resolve_seed(--seed, runtime.seed, default=42)`.
 4. Загрузка датасета через `load_configured_dataset()`: Hugging Face Hub или локальный `load_from_disk` артефакт.
 5. Применение `selection` из dataset config, затем `--limit`/runtime `limit`; сохранение `source_indices` и `dataset_selection` metadata.
-6. Формирование промптов из `question_col` и опционального `input_col`; извлечение gold через `parse_gold_answer()`.
+6. Формирование промптов из `question_col` и опционального `input_col`; извлечение gold через `parse_gold_answer()`. Сохранение .inputs.json/.inputs.md до загрузки токенизатора и модели.
 7. Загрузка токенизатора, применение chat template, сохранение `prompt_token_ids`; сортировка примеров по длине промпта для батчей.
 8. Выбор backend-а генерации:
   a. `auto + quantization: 8bit` → Transformers decode + attention/logprobs;
@@ -663,7 +664,11 @@ $$\mathrm{PRR}_{norm}=\frac{\mathrm{PRR}-\mathrm{PRR}_{random}}{\mathrm{PRR}_{or
 | `generations.json` | Основной артефакт `version: 2` с ответами, промптами, log-probabilities и metadata |
 | `generations.attn.npz` | Создаётся, если есть хотя бы одна attention-диагональ |
 | `generations.log` | DEBUG-лог генерации, включая fallback и ошибки attention |
+| `generations.inputs.json` | Выбранные исходные строки, эталоны, промпты до chat template и source_index |
+| `generations.inputs.md` | Читаемые вопросы, дополнительные входы и эталонные ответы |
 | Файл из `--progress-file` | Best-effort JSON с `progress` и `message`; необязателен |
+
+Снимки входов создаются после selection/limit в порядке выбранной выборки, до загрузки токенизатора и модели. Их наличие не доказывает успешное завершение генерации. В снимке `position` начинается с `1`, `source_index` — с `0`; `source_row` содержит полную исходную строку, а `prompt` — текст до chat template.
 
 Основной JSON содержит синхронные списки:
 

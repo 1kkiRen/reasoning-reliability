@@ -43,6 +43,7 @@ from src.config_loader import (
 )
 from src.dataset_loading import load_configured_dataset
 from src.dataset_selection import apply_dataset_selection
+from src.input_snapshot import write_input_snapshot
 from src.generation import BatchResult, attach_attention_maps, generate_batch, resolve_dtype
 from src.reproducibility import DEFAULT_SEED, configure_reproducibility, resolve_seed
 
@@ -721,6 +722,19 @@ def main() -> None:
             prompt = prompt_template.format(question=question)
         all_prompts.append(prompt)
         all_golds.append(parse_gold_answer(ds_cfg, row_dict))
+
+    write_input_snapshot(
+        args.output,
+        dataset=args.dataset,
+        dataset_config=ds_cfg,
+        rows=ds,
+        prompts=all_prompts,
+        golds=all_golds,
+        source_indices=source_indices,
+        dataset_selection=dataset_selection,
+        seed=seed,
+        prompt_config=args.prompt_config,
+    )
 
     # -- tokenizer + prompt ids shared by both phases --
     t0 = time.perf_counter()
