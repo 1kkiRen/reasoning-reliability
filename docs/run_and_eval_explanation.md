@@ -167,7 +167,7 @@ class MetricContext:
     log_likelihoods: List[List[float]]  # log-probs для каждого токена
     input_texts: Optional[List[str]]    # исходные промпты (нужны для PTrue и stats)
     raw_texts: Optional[List[str]]      # полные решения (нужны для PTrue full_solution)
-    quality_metric_name: str            # "accuracy" | "bertscore" | "f1"
+    quality_metric_name: str            # "accuracy" | "math" | "bertscore" | "f1"
     bert_scorer: Any                    # BertScoreMetric (или None)
     auroc_threshold: float              # порог бинаризации для BERTScore/F1
     extra_stats: Optional[Dict]         # доп. статистика (attention, tokens)
@@ -669,7 +669,9 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--model` | `None` | HF-имя или путь к модели (нужно только для P_true) |
 | `--model-config` | `None` | Конфиг модели из `configs/model/` (нужно только для P_true) |
 | `--seed` | metadata `generations.json` или `42` | Сид для детерминированной оценки и `P(True)` |
-| `--quality-metric` | `accuracy` | `accuracy`, `bertscore` или `f1` |
+| `--quality-metric` | `accuracy` | `accuracy`, `math`, `bertscore` или `f1` |
+| `--exclude-empty-answers` | выкл. | Не учитывать в AUROC/PRR/ECE примеры без извлечённого ответа |
+| `--auroc-bootstrap` | `0` | Число бутстрэп-выборок для 95%-интервала AUROC |
 | `--bertscore-lang` | `en` | Язык для BERTScore |
 | `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore |
 | `--p-true-batch-size` | `1` | Размер микробатча для расчёта `P(True)` (безопасный default по VRAM) |

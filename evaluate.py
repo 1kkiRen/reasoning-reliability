@@ -6,9 +6,10 @@
     - MaximumSequenceProbability  (не требует модели)
     - AttentionScore              (не требует модели; нужны данные из generate.py с collect_attention)
     - P_true                      (требует модели — укажите --model или --model-config)
+    - AnswerLength                (базовая линия: число токенов ответа)
 
 Метрики для каждого эстиматора:
-    - AUROC
+    - AUROC (и 95%-интервал при --auroc-bootstrap)
     - PRR / PRR_norm
     - ECE
 
@@ -71,6 +72,7 @@ ALL_ESTIMATORS: List[str] = [
     "maxprob",
     "attention_score",
     "p_true",
+    "answer_length",
 ]
 
 
@@ -327,9 +329,15 @@ def parse_args() -> argparse.Namespace:
 
     # -- качество --
     p.add_argument(
-        "--quality-metric", choices=["accuracy", "bertscore", "f1"], default="accuracy",
-        help="Метрика качества: accuracy, bertscore или f1.",
+        "--quality-metric", choices=["accuracy", "math", "bertscore", "f1"], default="accuracy",
+        help="Метрика качества: accuracy (exact match), math (сверка через sympy), bertscore или f1.",
     )
+    p.add_argument(
+        "--exclude-empty-answers", action="store_true",
+        help="Не учитывать в AUROC/PRR/ECE примеры без извлечённого ответа (обычно обрезка по max_tokens).",
+    )
+    p.add_argument("--auroc-bootstrap", type=int, default=0,
+                   help="Число бутстрэп-выборок для 95%%-интервала AUROC (0 — не считать).")
     p.add_argument("--auroc-threshold", type=float, default=0.5,
                    help="Порог бинаризации BERTScore для AUROC.")
     p.add_argument("--bertscore-lang", default="en",
@@ -387,6 +395,10 @@ def main() -> None:
     all_prompts: List[str]                 = gen_data["all_prompts"]
     all_greedy_tokens: List               = gen_data.get("all_greedy_tokens", [None] * len(preds))
     all_attention: List[Optional[np.ndarray]] = gen_data["all_attention"]
+    answered = np.array([bool(str(p or "").strip()) for p in preds])
+    if args.exclude_empty_answers:
+        print(f"[FILTER] Без ответа: {int((~answered).sum())} из {len(preds)}, "
+              "исключаются из AUROC/PRR/ECE.", file=sys.stderr)
 
     model_name: str = gen_data.get("metadata", {}).get("model_name", "unknown")
     dataset_name: str = gen_data.get("metadata", {}).get("dataset", "unknown")
@@ -473,6 +485,7 @@ def main() -> None:
         _attention_score_layer=0,
         quality_metric=args.quality_metric,
         auroc_threshold=args.auroc_threshold,
+        auroc_bootstrap=args.auroc_bootstrap,
         p_true_batch_size=args.p_true_batch_size,
     )
 
@@ -606,6 +619,19 @@ def main() -> None:
                         ctx_for_metrics.binary_quality = b[finite_mask]
         elif ue_scores_raw is not None:
             used_mask_for_export = np.ones(len(preds), dtype=bool)
+
+        # Пустой ответ ошибочен тривиально: оценщик, который ловит только такие, измеряет длину.
+        if (args.exclude_empty_answers and used_mask_for_export is not None
+                and ctx_for_metrics.uncertainty is not None):
+            keep = answered[used_mask_for_export]
+            ctx_for_metrics = copy.copy(ctx_for_metrics)
+            ctx_for_metrics.uncertainty = np.asarray(ctx_for_metrics.uncertainty, dtype=np.float64)[keep]
+            if ctx_for_metrics.quality_scores is not None:
+                ctx_for_metrics.quality_scores = np.asarray(ctx_for_metrics.quality_scores, dtype=np.float64)[keep]
+            if ctx_for_metrics.binary_quality is not None:
+                ctx_for_metrics.binary_quality = np.asarray(ctx_for_metrics.binary_quality, dtype=np.float64)[keep]
+            used_mask_for_export = used_mask_for_export & answered
+            n_used = int(keep.sum())
 
         _append_ue_rows(
             ue_score_rows,
