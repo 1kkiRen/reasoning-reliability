@@ -25,8 +25,8 @@
 1. Загружает датасет из Hugging Face Hub или локального `datasets.save_to_disk` артефакта.
 2. Генерирует ответы модели на математические задачи через Transformers или двухфазный режим vLLM decode + Transformers scoring/attention.
 3. Извлекает финальные ответы из `\boxed{}` формата.
-4. Вычисляет **метрики качества** (Accuracy, BERTScore, F1).
-5. Вычисляет **метрики калибровки** неопределённости:
+4. Вычисляет **качество ответа**: exact match, математическую эквивалентность (`math`), BERTScore или F1.
+5. Оценивает **ранжирование и калибровку** неопределённости:
    - **PRR** (Prediction-Rejection Ratio) — область под кривой Prediction-Rejection.
    - **AUROC** — площадь под ROC-кривой для бинарной задачи «правильно/неправильно».
    - **ECE** (Expected Calibration Error) для оценщиков неопределённости:
@@ -34,9 +34,12 @@
      - MaximumSequenceProbability
      - AttentionScore
      - PTrue
-6. Выводит результаты в форматах Markdown или LaTeX.
+6. Сравнивает оценщики с базовой оценкой по длине генерации (`AnswerLength`), при необходимости исключает пустые финальные ответы и строит bootstrap-интервал AUROC.
+7. Выводит таблицу Markdown или LaTeX и сохраняет оценки каждого примера в Parquet.
 
-Код разделён на **самостоятельные модули**, а метрики реализованы как **подключаемые плагины** с автоматическим обнаружением.
+Генерация и оценка разделены: сохранённые ответы можно оценивать повторно без нового decode. При этом выбор `--quality-metric` задаёт, что считать правильным, а UE-оценщик задаёт, какие ответы считать сомнительными. Это разные части эксперимента.
+
+Метрики реализованы как **подключаемые плагины** с автоматическим обнаружением. Описание ниже учитывает математическую оценку, фильтр пустых ответов и baseline по длине из PR №15.
 
 ---
 
@@ -55,6 +58,7 @@ src/                         ← основной пакет библиотек�
   dataset_loading.py         ← загрузка HF/local datasets по YAML-конфигу
   dataset_selection.py       ← deterministic subset/limit + metadata/source_indices
   answer_utils.py            ← extract_boxed_content(), parse_gold_answer()
+  math_equivalence.py        ← нормализация и сравнение математических ответов через SymPy
   attention_score_compat.py  ← AttentionScore для полного и компактного attention-формата
   formatting.py              ← render_markdown(), render_latex(), fmt()
   generation.py              ← generate_one(), generate_batch(), BatchResult, attach_attention_maps()
@@ -63,9 +67,9 @@ src/                         ← основной пакет библиотек�
   metrics/                   ← плагинная система метрик (авто-обнаружение)
     __init__.py              ← реестр: discover_metrics(), get_metrics(), get_all_columns()
     base.py                  ← MetricContext (общий контекст) + MetricModule (абстрактный класс)
-    accuracy.py              ← QualityMetric: Accuracy, BERTScore/F1, Perplexity UE  [order=0]
+    accuracy.py              ← QualityMetric: exact match/math/BERTScore/F1       [order=0]
     prr.py                   ← PRRMetric: PRR, PRR_norm                           [order=20]
-    auroc.py                 ← AUROCMetric: AUROC                                 [order=20]
+    auroc.py                 ← AUROCMetric: AUROC и bootstrap-интервал           [order=20]
     ece_perplexity.py        ← ECEPerplexityMetric: ECE (Perplexity/MaxProb)       [order=20]
     ece_p_true.py            ← ECEPTrueMetric: ECE (PTrue)                         [order=20]
     ece_attention.py         ← ECEAttentionMetric: ECE (AttentionScore)            [order=20]
@@ -78,7 +82,9 @@ configs/                     ← YAML-конфигурации
   server/                    ← vllm_local.yaml
 
 scripts/                     ← запускающие скрипты
-  run_all.sh                 ← batch-запуск generate.py + evaluate.py для всех моделей
+  run_all.sh                 ← запуск комбинаций из массивов MODELS и DATASETS
+  run_gemma4_gsm8k.sh         ← отдельный воспроизводимый запуск Gemma 4 на GSM8K
+  run_gemma4_all.py           ← последовательный запуск Gemma 4 по датасетам
   translate_datasets.py      ← перевод датасетов в локальные русскоязычные артефакты
   run_translate_datasets.sh  ← wrapper для translate_datasets.py
 
@@ -96,6 +102,12 @@ lm-polygraph/                ← vendored lm-polygraph (submodule)
 | `transformers` | Загрузка моделей и токенизаторов (`AutoModelForCausalLM`, `AutoTokenizer`) |
 | `datasets` | Загрузка датасетов с HuggingFace Hub |
 | `numpy` | Числовые операции |
+| `vllm` | Decode при backend `vllm`; импортируется при выборе этого режима |
+| `bitsandbytes` | Загрузка моделей с квантизацией 4-bit/8-bit |
+| `sympy` | Сравнение математических выражений в режиме `math` |
+| `scikit-learn` | AUROC и MinMax-нормализация для ECE в lm-polygraph |
+| `pyarrow` | Экспорт per-sample UE в Parquet; при отсутствии экспорт пропускается с предупреждением |
+| `bert-score` | Дополнительная зависимость для режима `bertscore` |
 | `tqdm` | Прогресс-бар |
 | `yaml` (через `config_loader`) | Чтение YAML-конфигов |
 
@@ -128,12 +140,14 @@ configs/
 └── server/       # vllm_local.yaml — для серверного режима (не используется в этом скрипте)
 ```
 
-Приоритет: **CLI-аргументы > dataset-level overrides > model config > defaults**.
+Для параметров модели приоритет такой: **CLI > блок `model:` в конфиге датасета > конфиг модели > встроенные значения**. Для `limit` используется `--limit`, затем `runtime.limit`; для seed — `--seed`, затем `runtime.seed`, затем `42`. Поле `runtime.output_dir` не заменяет обязательный `--output`.
 
 Датасет-конфиги поддерживают два источника данных:
 
 - Hugging Face Hub: `hf_path`, опционально `hf_config`, `split`, `data_files`, `data_dir`, `trust_remote_code`.
 - Локальные артефакты: `load_from_disk: true` и `disk_path`, которые загружаются через `datasets.load_from_disk()`.
+
+Если `INPUT_IN_DATASET` указывает на существующий каталог, загрузчик берёт `load_from_disk()` из него независимо от пути в YAML. Для существующего файла поддерживаются `.json`, `.jsonl` и `.csv`; файловый источник загружается как split `train`. В случае `DatasetDict` каталог должен содержать split из конфига. Имена колонок и gold parser по-прежнему задаются YAML-конфигом. Относительные `disk_path`, `data_files` и `data_dir` разрешаются от корня репозитория.
 
 Опциональный блок `selection` применяется до `--limit`. Сейчас реализован `type: random_subset` с полями `size` и `preserve_order`; выборка детерминируется общим seed. `generate.py` сохраняет исходные индексы выбранных строк в `source_indices`, а параметры выборки — в `metadata.dataset_selection`.
 
@@ -143,7 +157,7 @@ configs/
 
 ### Принцип работы
 
-Все файлы `*.py` в пакете `src/metrics/` (кроме `base.py`) автоматически сканируются при запуске. Из каждого модуля извлекаются классы, наследующие `MetricModule`, и регистрируются в реестре.
+При первом вызове `get_metrics()` функция `discover_metrics()` перечисляет соседние модули через `pkgutil.iter_modules()`, пропускает `base` и импортирует остальные. Найденные классы-наследники `MetricModule` создаются без аргументов и сохраняются в реестре. Ошибка импорта одного модуля записывается в лог; остальные модули продолжают загружаться. Результат обнаружения кэшируется в пределах процесса.
 
 ```python
 # src/metrics/__init__.py — упрощённая логика
@@ -209,12 +223,12 @@ class MetricModule(ABC):
 
 | order | Модуль | Что делает |
 |---|---|---|
-| 0 | `QualityMetric` | Accuracy, BERTScore, Perplexity UE; заполняет `ctx.quality_scores` и `ctx.uncertainty` |
+| 0 | `QualityMetric` | Exact match/math/BERTScore/F1 и начальная Perplexity; заполняет общий контекст |
 | 20 | `PRRMetric` | PRR, PRR_norm (использует `ctx.quality_scores`, `ctx.uncertainty`) |
-| 20 | `AUROCMetric` | AUROC (использует `ctx.binary_quality`, `ctx.uncertainty`) |
+| 20 | `AUROCMetric` | AUROC и опциональный 95%-интервал по `binary_quality` и UE |
 | 20 | `ECEPerplexityMetric` | ECE по Perplexity/MaxProb (использует `ctx.binary_quality`, `ctx.uncertainty`) |
 | 20 | `ECEPTrueMetric` | ECE по PTrue (использует `ctx.binary_quality`, `ctx.uncertainty`) |
-| 20 | `ECEAttentionMetric` | ECE по AttentionScore (использует `ctx.stats`, `ctx.binary_quality`) |
+| 20 | `ECEAttentionMetric` | ECE по готовой AttentionScore; при её отсутствии пробует вычислить её из `stats` |
 
 ---
 
@@ -242,7 +256,7 @@ if _src not in sys.path:
     sys.path.insert(0, _src)
 ```
 
-Модуль импортируется через `import polygraph_setup` в начале каждого файла, который использует lm-polygraph. Python гарантирует, что тело модуля выполняется только один раз, поэтому множественные `import polygraph_setup` безопасны.
+Модули проекта вызывают `import src.polygraph_setup` перед импортом компонентов lm-polygraph. Python выполняет тело этого модуля один раз в пределах процесса. Bootstrap позволяет импортировать отдельные компоненты vendored-библиотеки без выполнения её тяжёлых пакетных `__init__.py`.
 
 Импорты компонентов lm-polygraph выполняются после `src.polygraph_setup`. AttentionScore берётся из локального `src.attention_score_compat`, потому что текущий пайплайн сохраняет компактные диагонали attention вместо полных матриц.
 
@@ -303,6 +317,8 @@ if _src not in sys.path:
 
 Если `gold_parser: boxed`, но в тексте нет `\boxed{...}`, функция выбрасывает `ValueError`. Для gold-ответов это намеренно: конфиг или данные должны быть исправлены, а не молча оцениваться по пустой строке.
 
+Для предсказания поведение другое: `generate.py` записывает `extract_boxed_content(text) or ""`. Если модель не оформила финальный ответ в закрытый `\boxed{...}`, `preds[i]` будет пустой строкой, даже если в `raw_texts[i]` есть решение. Поэтому пустой извлечённый ответ сам по себе не доказывает обрезку по `max_tokens`: возможна и ошибка формата.
+
 ---
 
 ## 6. Генерация текста (`src/generation.py`)
@@ -353,7 +369,7 @@ class BatchResult:
 
 ### `generate_batch(model, tokenizer, prompts, ...) -> List[BatchResult]`
 
-**Батчевая генерация** — основной метод генерации в `main()`.
+**Батчевая генерация** — метод decode для Transformers-backend в `generate.py`. При backend `vllm` decode выполняется отдельно, а `attach_attention_maps()` получает уже готовые token IDs.
 
 **Параметры:**
 - `collect_attention=True` — после генерации делает дополнительный forward pass для сбора компактных attention-диагоналей.
@@ -390,158 +406,142 @@ class BatchResult:
 5. Выполняет `model(input_ids=full_ids, attention_mask=ones, output_attentions=False, use_cache=False)`.
 6. Из logits этого же forward pass считает teacher-forced log-probs сгенерированных токенов.
 7. Сохраняет `br.attention = diag[np.newaxis, :, :]`, то есть форму `(1, heads, gen_len)`.
-8. Если attention forward ловит OOM, повторяет logits-only forward без attention и сохраняет log-probs, но `br.attention = None`.
+8. При OOM во время attention-forward удаляет hooks и повторяет logits-only forward. Если он тоже завершается OOM, записывает `-30.0` для каждого сгенерированного токена и `br.attention = None`. Эти значения — placeholders, а не измеренные вероятности; случаи fallback видны в логе.
 
 **Важные детали:**
 - Обрабатывается **по одному примеру** (не батчем) — каждый имеет свою длину последовательности.
-- `generate.py` всегда отключает `sliding_window` в конфиге модели.
+- При загрузке Transformers-модели в `generate.py` выставляется `config.sliding_window = None`. Это не означает, что все вложенные конфиги любой архитектуры автоматически изменены.
+- `_decoder_layers()` ищет слои по нескольким путям, включая `model.language_model.layers` для Gemma. Если слои не найдены, код пытается сохранить log-probs без attention.
 - `attn_implementation="eager"` и переход на `bfloat16` включаются только если в model config задано `enforce_eager: true`; иначе используется backend модели по умолчанию.
 - Если `br.attention = None`, данные AttentionScore для этого примера не собраны; при оценке такой пример получает `NaN` для AttentionScore.
 - Компактная диагональ полностью определяет AttentionScore для сохранённого generated-token attention-блока, потому что формула использует только `np.diag(attn)`.
 
 ---
 
+
 ## 6.5 Оценщики неопределённости (`src/ue_estimators.py`)
 
-Модуль инкапсулирует все UE-оценщики и предоставляет единый API для `main()`.
+Оценщик записывает в `ctx.uncertainty` по одному числу на пример. Во всех текущих вариантах **большее значение означает большую неопределённость**. Название `AnswerLength` обозначает baseline с той же ориентацией: длинные генерации считаются более сомнительными.
 
-### Поддерживаемые оценщики
+| Ключ / основные алиасы | Метка в таблице | Данные для расчёта |
+|---|---|---|
+| `perplexity`, `ppl` | `Perplexity` | Сохранённые token log-probabilities |
+| `maxprob`, `max_probability`, `maximum_sequence_probability` | `MaximumSequenceProbability` | Сохранённые token log-probabilities |
+| `attention_score`, `attn` | `AttentionScore (layer=0)` | Attention-архив и ID сгенерированных токенов |
+| `p_true`, `ptrue` | Разворачивается в `PTrue(final_answer)` или `PTrue(full_solution)` | Whitebox-модель и текст ответа |
+| `p_true_final`, `ptrue_final_answer` | `PTrue(final_answer)` | `all_prompts` и извлечённый `preds` |
+| `p_true_full`, `ptrue_full_solution` | `PTrue(full_solution)` | `all_prompts` и полный `raw_texts` |
+| `answer_length`, `length` | `AnswerLength` | `len(log_likelihoods[i])` |
 
-| Ключ / алиас | Нормализованное имя | Класс | Требования |
-|---|---|---|---|
-| `perplexity`, `ppl` | `perplexity` | `Perplexity` | — |
-| `maxprob`, `max_probability` | `maxprob` | `MaximumSequenceProbability` | — |
-| `p_true`, `ptrue` | `p_true` | `PTrue` | whitebox-модель остаётся в памяти |
-| `p_true_final`, `ptrue_final_answer` | `p_true_final` | `PTrue` | использует извлечённый финальный ответ |
-| `p_true_full`, `ptrue_full_solution` | `p_true_full` | `PTrue` | использует полный `raw_texts` |
-| `attention_score`, `attn` | `attention_score` | `AttentionScore` | `.attn.npz` из `generate.py` |
-
-### Ключевые функции
+Алиасы относятся к программному API `normalize_ue_name()` и `compute_uncertainty()`. В CLI нет параметра выбора списка оценщиков: `evaluate.py` сам собирает все доступные варианты.
 
 ```python
 def compute_uncertainty(ctx, ue_name, *, whitebox_model=None, attention_layer=None) -> str:
-    """
-    Вычисляет UE и записывает ctx.uncertainty + ctx.uncertainty_name.
-    Возвращает человекочитаемое имя оценщика (для столбца "Estimator").
-    """
+    """Записывает UE в контекст и возвращает метку строки таблицы."""
 
 def ue_requires_whitebox(ue_name: str) -> bool:
-    """True для оценщиков, которым нужна whitebox-модель (семейство p_true)."""
+    """True для семейства p_true."""
 
 def ece_metric_for_ue(ue_name: str) -> str:
-    """Возвращает имя ECE-модуля для выбранного UE. Импортируется в main() для фильтрации ннеподходящих ECE."""
-    # p_true     -> "ece_p_true"
-    # attn       -> "ece_attention_score"
-    # все остальные -> "ece_perplexity"
+    """Выбирает ECE-модуль; для answer_length возвращает пустую строку."""
 
 def list_supported_estimators() -> Tuple[str, ...]:
-    """Возвращает кортеж поддерживаемых оценщиков."""
+    """Возвращает нормализованные имена поддерживаемых оценщиков."""
 ```
 
-**Как выбирается ECE-модуль:** Для каждого UE-оценщика `ece_metric_for_ue()` возвращает соответствующий модуль-имя, а `main()` фильтрует остальные ECE-модули из ячейки (чтобы не считать несущественные ECE).
+Для PTrue выбирается `ece_p_true`, для AttentionScore — `ece_attention_score`, для Perplexity и MaxProb — `ece_perplexity`. У `AnswerLength` **нет ECE**: runner исключает все ECE-модули из его строки. PRR и AUROC для длины считаются обычным образом.
 
-Для `PTrue` перед расчётом проверяется, что строка `"True"` токенизируется в один токен для выбранной модели. Расчёт выполняется микробатчами через `--p-true-batch-size`, потому что `PromptCalculator` в lm-polygraph не разбивает большой набор примеров сам.
+`AnswerLength` измеряет длину **всей записанной генерации**, включая рассуждение, по количеству элементов `log_likelihoods[i]`. Это не длина текста внутри `\boxed{}` и не повторная токенизация `preds[i]`. Пустому списку log-probabilities соответствует длина `0`.
+
+### Как считается P(True)
+
+Сначала проверяется, что `"True"` после удаления BOS/EOS токенизируется в один токен. Затем `PromptCalculator` получает исходный task prompt и либо финальный ответ, либо полное решение, формирует проверочный промпт и считает log-probability токена `True`. `PTrue` меняет знак этой log-probability:
+
+$$u_i^{PTrue} = -\log p(\mathrm{True}\mid\text{проверочный промпт}).$$
+
+Расчёт разбит на микробатчи размера `--p-true-batch-size` (по умолчанию `1`). Параметр `--p-true-source both` создаёт две отдельные строки с разными источниками ответа. Если для full-варианта нет `raw_texts`, его расчёт завершается предупреждением и строкой без доступных UE-метрик; текст финального ответа не подставляется вместо полного решения.
 
 ---
+
 
 ## 7. Модули метрик (`src/metrics/`)
 
-### 7.1 `src/metrics/accuracy.py` — `QualityMetric` (order=0)
+### 7.1 `accuracy.py` — `QualityMetric` (order=0)
 
-**Назначение:** Базовые метрики качества и оценка неопределённости (Perplexity).
+Модуль выполняется один раз до перебора UE-оценщиков и возвращает `Accuracy` и `MeanQuality`. Он строит `stats` с `greedy_texts=preds`, `greedy_log_likelihoods=log_likelihoods`, добавляет промпты, attention-данные и модель, если они переданы.
 
-**Столбцы:** `Accuracy`, `MeanQuality`
+| `--quality-metric` | `Accuracy` | `MeanQuality` и `quality_scores` | `binary_quality` для AUROC/ECE |
+|---|---|---|---|
+| `accuracy` | Доля exact match после `.strip()` | Те же 0/1 | Те же 0/1 |
+| `math` | Доля математически эквивалентных ответов | Те же 0/1 | Те же 0/1 |
+| `bertscore` | Доля exact match | BERTScore, ограниченный через `clip` диапазоном `[0, 1]` | `quality >= --auroc-threshold` |
+| `f1` | Доля exact match | Token-overlap F1 | `quality >= --auroc-threshold` |
 
-**Что делает:**
-1. Строит `stats` dict для lm-polygraph из `ctx.preds`, `ctx.log_likelihoods` и `ctx.extra_stats`.
-2. `AccuracyMetric()` — exact match после `.strip()`.
-3. Если `quality_metric_name == "bertscore"`: `BertScoreMetric()` — семантическое сходство (0..1).
-4. Если `quality_metric_name == "f1"`: token-overlap F1 по извлечённым финальным ответам (0..1), с явным поведением для пустых ответов.
-5. Вычисляет `Perplexity()(stats)` — начальную оценку неопределённости.
-6. Бинаризует quality для AUROC/ECE: для `accuracy` берёт 0/1 как есть, для `bertscore` и `f1` применяет `ctx.auroc_threshold`.
-7. Записывает в `ctx`: `accuracy_scores`, `quality_scores`, `binary_quality`, `uncertainty`, `stats`.
+Следовательно, колонка `Accuracy` при выборе `math` уже не является строгим строковым совпадением. Для `accuracy` и `math` колонки `Accuracy` и `MeanQuality` совпадают. Для BERTScore и F1 порог влияет на AUROC/ECE, но PRR использует исходные непрерывные `quality_scores`.
 
-**Запускается первым** (order=0), потому что все остальные метрики зависят от заполненного контекста.
+F1 приводит текст к нижнему регистру, нормализует пробелы и выделяет числа, латинские слова и отдельные символы регулярным выражением. Совпадение считается по мультимножествам токенов: если оба списка пусты, F1 равен `1`; если пуст только один — `0`. Это не оценка математической эквивалентности и не полноценный языковой токенизатор.
 
----
+Модуль также вычисляет начальную Perplexity. Перед каждой строкой таблицы runner заменяет `ctx.uncertainty` результатом активного оценщика.
 
-### 7.2 `src/metrics/prr.py` — `PRRMetric` (order=20)
+### 7.2 `src/math_equivalence.py` — сравнение математических ответов
 
-**Назначение:** PRR (Prediction-Rejection Ratio).
+`is_equivalent(pred, gold)` сравнивает уже извлечённый финальный ответ с эталоном. Она не читает рассуждение и не ищет `\boxed{}` самостоятельно.
 
-**Столбцы:** `PRR`, `PRR_norm`
+1. `_clean()` удаляет часть LaTeX-оформления, разделители тысяч и известные суффиксы единиц; нормализует варианты ответа вроде `(B)` и правую часть простого `x = 5`.
+2. Строки, совпавшие без пробелов и с учётом приведения регистра, сразу признаются эквивалентными. Пустое предсказание всегда считается неправильным.
+3. Частые конструкции `\frac`, `\sqrt`, степени и некоторые функции переводятся в синтаксис SymPy. Проверяется, что разность выражений упрощается до нуля, либо её численное комплексное значение имеет модуль меньше `1e-9`.
+4. Для совпадающих внешних круглых/квадратных скобок компоненты сравниваются **по порядку**. Остальные списки, разделённые запятыми верхнего уровня, и развёрнутый `\pm` сравниваются как мультимножества.
 
-**Управление:** модуль читает `ctx.args.prr`; текущий `evaluate.py` выставляет `prr=True` и не регистрирует `--no-prr`.
+Примеры поведения, покрытые тестами:
 
-**Что делает:**
-- Использует `PredictionRejectionArea()` из lm-polygraph.
-- Нормализует PRR относительно oracle и random baseline:
-  ```
-  PRR_norm = (PRR - random_PRR) / (oracle_PRR - random_PRR)
-  ```
+| Предсказание | Эталон | Результат |
+|---|---|---|
+| `0.09` | `9/100` | Совпадают |
+| `\frac{5}{9}` | `\frac59` | Совпадают |
+| `2\sqrt{2}` | `\sqrt{8}` | Совпадают |
+| `3, -2` | `-2, 3` | Совпадают |
+| `(2, 1)` | `(1, 2)` | Не совпадают: порядок важен |
+| `1 \pm \sqrt{2}` | `1 + \sqrt{2}, 1 - \sqrt{2}` | Совпадают |
+| Пустая строка | `18` | Не совпадают |
 
----
+Это набор эвристик, а не универсальная проверка математических доказательств. Числовой допуск абсолютный; нормализация процентов удаляет знак `%`, но не делит число на `100`. Не все LaTeX-конструкции, отношения и единицы поддержаны. SymPy-разбор ограничен выражениями длиной до 120 символов после преобразования; для отдельных операций заданы таймауты через `SIGALRM` (разбор — 3 с, упрощение — 5 с). Такой механизм рассчитан на основной поток Unix-процесса, а не на произвольный поток или Windows.
 
-### 7.3 `src/metrics/auroc.py` — `AUROCMetric` (order=20)
+### 7.3 `prr.py` — `PRRMetric`
 
-**Назначение:** AUROC (Area Under ROC Curve).
+Модуль возвращает `PRR` и `PRR_norm`. `PredictionRejectionArea()` сортирует примеры по возрастанию UE и оценивает среднее качество сохраняемых префиксов. Перед расчётом библиотека MinMax-нормализует качество; для обычной смеси правильных и неправильных бинарные 0/1 остаются 0/1.
 
-**Столбцы:** `AUROC`
+Нормализованный результат сравнивается с oracle (сортировка по `-quality_scores`) и случайным порядком:
 
-**Управление:** модуль читает `ctx.args.auroc`; текущий `evaluate.py` выставляет `auroc=True` и не регистрирует `--no-auroc`.
+$$\mathrm{PRR}_{norm}=\frac{\mathrm{PRR}-\mathrm{PRR}_{random}}{\mathrm{PRR}_{oracle}-\mathrm{PRR}_{random}}.$$
 
-**Что делает:**
-- Бинаризует quality: `1` если correct, `0` если incorrect.
-- Вычисляет `ROCAUC()((-ue).tolist(), binary.tolist())` — инвертирует UE, т.к. AUROC ожидает высокие значения для положительного класса.
-- Возвращает `None`, если все ответы правильные или все неправильные (нужны оба класса).
+В vendored lm-polygraph random baseline усредняется по 1000 перестановкам с seed `42`. Если oracle и random равны, `normalize_metric()` оставляет исходное значение, а не делит на ноль. Поэтому на вырожденных данных привычная интерпретация `0 = random`, `1 = oracle` может не работать.
 
----
+### 7.4 `auroc.py` — `AUROCMetric`
 
-### 7.4 `src/metrics/ece_perplexity.py` — `ECEPerplexityMetric` (order=20)
+Положительный класс — правильный ответ (`binary_quality=1`), score — `-uncertainty`. Чем меньше UE у правильных ответов относительно неправильных, тем выше AUROC. Если после фильтрации нет двух классов или расчёт завершился ошибкой, возвращается `AUROC=None`.
 
-**Назначение:** ECE по оценщику Perplexity (и по умолчанию для MaxProb).
+При `--auroc-bootstrap N`, где `N > 0`, добавляются `AUROC_low` и `AUROC_high`:
 
-**Столбцы:** `ECE`
+- Из используемых пар `(UE, binary_quality)` берутся `N` повторных выборок с возвращением, каждая того же размера.
+- Выборки с одним классом пропускаются; число удачных повторов может быть меньше `N`.
+- Границы — 2.5-й и 97.5-й процентили полученных AUROC.
+- Bootstrap использует отдельный `np.random.default_rng(0)`, независимо от `--seed`.
 
-**Управление:** модуль читает `ctx.args.ece`; текущий `evaluate.py` выставляет `ece=True` и не регистрирует `--no-ece`.
+При выключенном bootstrap или недоступном AUROC модуль не возвращает ключи границ. Таблица добавляет колонки по реально полученным ключам результатов; это может отличаться от полного списка в свойстве `columns`.
 
-**Что делает:**
-```python
-ece = ECE(normalize=True)
-val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
-```
-Доступен при наличии `ctx.uncertainty` (Perplexity/MaxProb).
+### 7.5 ECE-модули
 
----
+Все три модуля используют `ECE(normalize=True)` из vendored lm-polygraph: меняют знак UE, MinMax-нормализуют уверенность на текущей выборке и считают ошибку по 20 бинам.
 
-### 7.5 `src/metrics/ece_p_true.py` — `ECEPTrueMetric` (order=20)
+| Модуль | Оценщик | Дополнительное условие |
+|---|---|---|
+| `ece_perplexity.py` | Perplexity, MaxProb | Есть UE и бинарное качество |
+| `ece_p_true.py` | Оба варианта PTrue | Внутреннее `uncertainty_name == "PTrue"` |
+| `ece_attention.py` | AttentionScore | Использует уже рассчитанную UE либо получает её из `stats`; при полностью `NaN` возвращает `None` |
 
-**Назначение:** ECE по оценщику PTrue.
+Для `AnswerLength` ECE не запускается. У остальных оценщиков отсутствие необходимых данных или перехваченная ошибка обычно даёт `None`, который отображается как `N/A`.
 
-**Столбцы:** `ECE`
-
-**Управление:** модуль читает `ctx.args.ece`; текущий `evaluate.py` выставляет `ece=True` и не регистрирует `--no-ece`.
-
-**Что делает:**
-- Использует `ctx.uncertainty` (PTrue).
-- Подаёт результат в `ECE(normalize=True)`.
-
----
-
-### 7.6 `src/metrics/ece_attention.py` — `ECEAttentionMetric` (order=20)
-
-**Назначение:** ECE по оценщику AttentionScore.
-
-**Столбцы:** `ECE`
-
-**Что делает:**
-- Проверяет, что в `ctx.stats` есть ключи `greedy_tokens` и `forwardpass_attention_weights`.
-- Вычисляет локальный `src.attention_score_compat.AttentionScore(layer=0)(stats)`.
-- Подаёт результат в `ECE(normalize=True)`.
-- Если данные отсутствуют или все значения `NaN` — возвращает `None`.
-
-**Данные:** доступны автоматически при наличии файла `.attn.npz` рядом с `--generations`
-(создаётся `generate.py`, если attention удалось собрать хотя бы для одного примера).
+Методы плагинов `add_cli_args()` объявляют дополнительные флаги, но **`evaluate.py` их не вызывает**. Текущий CLI не принимает `--no-prr`, `--no-auroc`, `--no-ece` или `--collect-attention`: runner создаёт внутренний `SimpleNamespace` с включёнными метриками.
 
 ---
 
@@ -549,7 +549,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 ### `fmt(v: Optional[float], d: int) -> str`
 
-Форматирует число с `d` десятичными знаками. Возвращает `"N/A"` для `None`.
+Форматирует число с `d` десятичными знаками. Возвращает `"N/A"` для `None`; `NaN` и `Inf` не заменяет на `N/A`, а форматирует как `nan` и `inf`.
 
 ### `render_markdown(headers, rows) -> str`
 
@@ -557,7 +557,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 ### `render_latex(headers, rows) -> str`
 
-Генерирует LaTeX `tabular` таблицу.
+Генерирует LaTeX `tabular`. Имена и значения соединяются без автоматического экранирования LaTeX-символов; при включении таблицы в документ учитывайте подчёркивания и другие специальные символы в строковых полях.
 
 ---
 
@@ -579,7 +579,7 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--runtime-config` | `default` | Имя runtime-конфига |
 | `--model` | из конфига | Переопределение имени/пути модели |
 | `--dtype` | из конфига | Переопределение dtype |
-| `--limit` | из конфига/runtime | Ограничение числа примеров после dataset selection |
+| `--limit` | `runtime.limit` или без ограничения | Ограничение числа примеров после dataset selection |
 | `--max-tokens` | из конфига | Максимум новых токенов |
 | `--do-sample` | из конфига | Включить стохастический сэмплинг |
 | `--temperature` | из конфига | Температура сэмплирования |
@@ -588,9 +588,10 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 | `--generation-backend` | `auto` | `auto`, `vllm` или `transformers`; в `auto` 8-bit модели генерируются через Transformers, остальные через vLLM |
 | `--batch-size` | `256` | Размер чанка запросов vLLM и чанка второй scoring-фазы |
 | `--vllm-tensor-parallel-size` | из model config или `CUDA_VISIBLE_DEVICES` | Tensor parallel size для vLLM |
-| `--vllm-gpu-memory-utilization` | из model config | Доля VRAM для vLLM KV-cache |
-| `--vllm-max-model-len` | `None` | Опциональный `max_model_len` для vLLM |
+| `--vllm-gpu-memory-utilization` | model config или `0.90` | Доля VRAM для vLLM KV-cache |
+| `--vllm-max-model-len` | `model.vllm_max_model_len` или default vLLM | Ограничение контекста vLLM |
 | `--log-level` | `INFO` | Уровень логирования для консоли |
+| `--progress-file` | `None` | Необязательный JSON прогресса для внешнего runner/UI |
 | `--output` | обязательный | Путь к выходному JSON (карты внимания — в `.attn.npz` рядом) |
 
 #### Логирование
@@ -615,7 +616,9 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 Для 8-bit Transformers backend загрузка остаётся в `float16` даже при `enforce_eager: true`: bitsandbytes 8-bit matmul всё равно приводит `bfloat16` activations к `float16`, а большой padded prefill может падать CUDA-ошибкой `invalid configuration argument`. Поэтому effective batch size дополнительно ограничивается по `batch_size * max_prompt_tokens <= 60000` и уменьшается дальше при такой CUDA-ошибке.
 
-Для 4-bit model config vLLM запускается с `bitsandbytes` load format. Для 8-bit bitsandbytes base-checkpoints vLLM decode отключён в честном режиме, чтобы не смешивать генерацию одной precision с scoring другой precision.
+Для 4-bit model config vLLM запускается с `bitsandbytes` load format. Для 8-bit bitsandbytes base-checkpoints vLLM decode отключён, чтобы не смешивать генерацию одной precision с scoring другой precision. В режиме `auto` отсутствие vLLM не переключает запуск на Transformers автоматически: нужно явно указать `--generation-backend transformers`.
+
+Для Gemma 4 есть конфиг `gemma4_26b_a4b_it`: `bfloat16`, `enforce_eager: true`, контекст vLLM `8192`, tensor parallel `1`. Параметр `limit_mm_per_prompt` передаётся в vLLM, чтобы не резервировать ресурсы для изображений и видео в текстовых экспериментах. Промпт выбирается отдельно через `--prompt-config gemma_math`.
 
 #### Алгоритм `main()`
 
@@ -647,17 +650,39 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 13. Если выбран Transformers backend: `generate_batch(..., collect_attention=True)` генерирует ответы и собирает logprobs/attention той же моделью.
 14. Если выбран vLLM backend: teacher-forced forward по готовым `prompt_ids + generated_token_ids` через `attach_attention_maps()`.
 15. Оперативная проверка exact-match accuracy (INFO-лог).
-16. Сохранение в JSON + .attn.npz.
+16. Сохранение в JSON + .attn.npz, если attention собран хотя бы для одного примера.
 ```
+
 
 #### Формат выходных файлов
 
-- **`<output>.json`** — `version: 2`, `preds`, `golds`, `raw_texts`, `log_likelihoods`, `all_prompts`, `all_greedy_tokens`, `source_indices`, metadata (`model_name`, `dataset`, `seed`, `deterministic_algorithms`, `attention_format`, `dataset_selection`).
-- **`<output>.attn.npz`** — компактные диагонали attention формы `(1, heads, gen_len)` (sparse: только для примеров с `attention != None`),
-  ключи: строковые индексы, плюс `_index` (валидные индексы), `_total` (всего примеров) и `_format`.
-- **`<output>.log`** — полный DEBUG-лог генерации.
+Для `--output results/run/generations.json` имена файлов будут следующими. Расширения заменяются через `Path.with_suffix()`: например, `generations.attn.npz`, а не `generations.json.attn.npz`.
+
+| Файл | Что содержит |
+|---|---|
+| `generations.json` | Основной артефакт `version: 2` с ответами, промптами, log-probabilities и metadata |
+| `generations.attn.npz` | Создаётся, если есть хотя бы одна attention-диагональ |
+| `generations.log` | DEBUG-лог генерации, включая fallback и ошибки attention |
+| Файл из `--progress-file` | Best-effort JSON с `progress` и `message`; необязателен |
+
+Основной JSON содержит синхронные списки:
+
+| Поле | Содержимое элемента с индексом `i` |
+|---|---|
+| `preds` | Последний извлечённый финальный ответ или `""` |
+| `golds` | Эталон после `parse_gold_answer()` |
+| `raw_texts` | Полный сгенерированный текст |
+| `log_likelihoods` | Token log-probabilities всей записанной генерации |
+| `all_prompts` | Task prompt до chat template |
+| `all_greedy_tokens` | ID сгенерированных токенов |
+| `source_indices` | Индекс строки в исходном split до selection/limit |
+
+Сортировка по длине применяется для вычисления батчей; результаты возвращаются в порядок выбранной выборки. Metadata включает `model_name`, `dataset`, `seed`, `deterministic_algorithms`, `attention_format="diag_generated_block"` и `dataset_selection`. Основной JSON не хранит полный разрешённый конфиг или версии библиотек; для воспроизводимого эксперимента их нужно сохранять отдельно, как это делают специализированные runner-скрипты.
+
+В NPZ ключи `"0"`, `"1"`, … содержат массивы `(1, heads, gen_len)` только для примеров с собранным attention. `_index` перечисляет их индексы, `_total` содержит общее число примеров, `_format` — `diag_generated_block`. Индекс слоя `0` здесь означает единственный **сохранённый** средний слой, а не первый слой исходной модели.
 
 ---
+
 
 ### 9.2 `evaluate.py` — оценка
 
@@ -665,495 +690,335 @@ val = ece(ctx.uncertainty.tolist(), ctx.binary_quality.tolist())
 
 | Аргумент | По умолчанию | Описание |
 |---|---|---|
-| `--generations` | обязательный | JSON-файл с генерациями (выход `generate.py`) |
-| `--model` | `None` | HF-имя или путь к модели (нужно только для P_true) |
-| `--model-config` | `None` | Конфиг модели из `configs/model/` (нужно только для P_true) |
-| `--seed` | metadata `generations.json` или `42` | Сид для детерминированной оценки и `P(True)` |
-| `--quality-metric` | `accuracy` | `accuracy`, `math`, `bertscore` или `f1` |
-| `--exclude-empty-answers` | выкл. | Не учитывать в AUROC/PRR/ECE примеры без извлечённого ответа |
-| `--auroc-bootstrap` | `0` | Число бутстрэп-выборок для 95%-интервала AUROC |
-| `--bertscore-lang` | `en` | Язык для BERTScore |
-| `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore |
-| `--p-true-batch-size` | `1` | Размер микробатча для расчёта `P(True)` (безопасный default по VRAM) |
-| `--p-true-source` | `final` | Источник для `P(True)`: `final`, `full`, `both` |
-| `--format` | `markdown` | Формат вывода |
-| `--digits` | `4` | Число десятичных знаков |
-| `--output` | `None` | Файл для записи таблицы |
-| `--ue-scores-output` | рядом с generations: `ue_scores.parquet` | Путь к parquet с per-sample UE score |
+| `--generations` | Обязательный | JSON от `generate.py` |
+| `--model` | `None` | HF-имя/локальный путь модели для PTrue; имеет приоритет над именем в model config |
+| `--model-config` | `None` | YAML-конфиг модели для PTrue; должен соответствовать генерации |
+| `--seed` | `metadata.seed`, затем `42` | Seed оценки и PTrue; не меняет seed bootstrap AUROC |
+| `--quality-metric` | `accuracy` | `accuracy`, `math`, `bertscore`, `f1` |
+| `--exclude-empty-answers` | Выключен | Исключить пустые извлечённые ответы из AUROC/PRR/ECE |
+| `--auroc-bootstrap` | `0` | Число повторных выборок для 95%-интервала AUROC; при `<= 0` интервал не считается |
+| `--auroc-threshold` | `0.5` | Порог бинаризации BERTScore **и F1** для AUROC/ECE |
+| `--bertscore-lang` | `en` | Язык BERTScore, например `en` или `ru` |
+| `--p-true-batch-size` | `1` | Размер микробатча PromptCalculator |
+| `--p-true-source` | `final` | `final`, `full` или `both` |
+| `--format` | `markdown` | `markdown` или `latex` |
+| `--digits` | `4` | Знаков после запятой в таблице |
+| `--output` | `None` | Файл таблицы; иначе stdout |
+| `--ue-scores-output` | `ue_scores.parquet` рядом с JSON | Файл per-sample UE; имя не зависит от `--output` |
+| `--progress-file` | `None` | Необязательный JSON прогресса для внешнего runner/UI |
 
-`evaluate.py` не принимает `--ue-estimators`: он всегда запускает все доступные оценщики:
+Без новых флагов качество по-прежнему оценивается через exact match, пустые ответы остаются в выборке, bootstrap выключен. Дополнительно всегда появляется строка `AnswerLength`.
 
-| Оценщик | Условие |
+`evaluate.py` не принимает `--ue-estimators` и запускает оценщики в следующем порядке:
+
+| Оценщик | Условие включения |
 |---|---|
-| `perplexity` | всегда |
-| `maxprob` | всегда |
-| `attention_score` | если `.attn.npz` существует рядом с `--generations` |
-| `p_true` | только если задан `--model` или `--model-config` |
+| `perplexity` | Всегда |
+| `maxprob` | Всегда |
+| `attention_score` | Есть хотя бы одна непустая attention-запись |
+| `p_true` | Задан `--model` или `--model-config`; разворачивается согласно `--p-true-source` |
+| `answer_length` | Всегда |
 
-**Примечание по памяти для `P(True)`:**
-- `--p-true-batch-size` влияет только на этап расчёта `P(True)` в `compute_uncertainty()`;
-  значение по умолчанию `1` (при стабильной памяти можно увеличить для скорости).
+Имя модели из metadata используется в строках таблицы, но **не включает PTrue автоматически**. Для оценки сохранённых файлов без PTrue не передавайте model-аргументы. Выбор `bertscore` может загрузить отдельную encoder-модель даже без загрузки LLM.
 
-### Алгоритм `main()`
+#### Порядок вычислений
 
-```
-1. Разбор аргументов CLI.
-2. Загрузка `generations.json` и, если есть, соседнего `.attn.npz`; вывод metadata о модели, датасете, seed и dataset selection.
-3. Разрешение сида через `resolve_seed(--seed, metadata.seed, default=42)` и настройка воспроизводимости через `configure_reproducibility()`.
-4. Определение доступных UE-оценщиков:
-   - `perplexity`, `maxprob` всегда;
-   - `attention_score`, если есть непустой `.attn.npz`;
-   - `p_true`, если задан `--model` или `--model-config`.
-5. Для `--p-true-source full` разворачивает `p_true` в `p_true_full`; для `both` — в `p_true_final` и `p_true_full`.
-6. При необходимости загружает whitebox-модель только для P(True).
-7. Формирует `extra_stats` для AttentionScore:
-   - `greedy_tokens`;
-   - `forwardpass_attention_weights`.
-8. Опционально загружает BERTScore модель.
-9. Создаёт `MetricContext`.
-10. Один раз считает quality через `QualityMetric`.
-11. Для каждого UE-оценщика:
-    - вызывает `compute_uncertainty()`;
-    - выбирает подходящий ECE-модуль через `ece_metric_for_ue()`;
-    - считает PRR, AUROC и соответствующий ECE.
-12. Сохраняет per-sample UE scores в parquet (`--ue-scores-output` или `ue_scores.parquet` рядом с generations).
-13. Формирует и выводит таблицу результатов.
-```
+1. Загружаются JSON и соседний `.attn.npz`, если он существует. Проверяется длина `source_indices`, если это поле есть. При отсутствии `all_greedy_tokens` runner подставляет список `None`; он не восстанавливает реальные token IDs. Для надёжного расчёта AttentionScore нужны согласованные JSON и NPZ из одной генерации.
+2. Выбирается seed и настраивается воспроизводимость. Строится маска `answered[i] = bool(str(preds[i] or "").strip())`.
+3. Определяются оценщики; при необходимости загружаются whitebox-модель для PTrue и BERTScore.
+4. `QualityMetric` один раз вычисляет качество **всех** записанных примеров.
+5. Для каждого оценщика создаётся копия контекста и вычисляется UE. Ошибка оценщика записывается в предупреждение, UE становится недоступной.
+6. Для PTrue из агрегированных UE-метрик исключаются `NaN`/`Inf`; при несовпадении длин используется общий префикс UE и предсказаний.
+7. При `--exclude-empty-answers` дополнительно применяется маска непустых `preds`. Фильтруются UE, `quality_scores` и `binary_quality`, затем считаются PRR, AUROC и подходящий ECE.
+8. Сохраняются per-sample UE и таблица результатов. Исходный файл генераций не переписывается.
 
-Parquet с per-sample UE scores содержит поля `model`, `dataset`, `estimator`, `ue_name`, `p_true_source`, `sample_idx`, `ue_score`, `is_finite`, `used_in_metrics`. Для PTrue невалидные `NaN`/`Inf` значения остаются в parquet, но исключаются из агрегированных метрик через `used_in_metrics=false`.
+#### Что именно меняет фильтр пустых ответов
 
-### Управление памятью GPU
+Фильтр проверяет **наличие извлечённого финального ответа**, а не наличие текста решения и не достижение лимита токенов. Генерация с содержательным `raw_texts`, но без закрытого `\boxed{}`, тоже исключается.
 
-`evaluate.py` обычно не загружает LLM: Perplexity, MaxProb и AttentionScore считаются из сохранённых файлов. Модель загружается только для `P(True)`, если указан `--model` или `--model-config`.
+`Accuracy` и `MeanQuality` берутся из общего `quality_results` **до фильтрации** и остаются одинаковыми во всех строках. Колонка `N` показывает число примеров, оставленных для UE-метрик конкретной строки. Например, при 100 генерациях и 80 непустых ответах `Accuracy` считается по 100, а `N` обычных доступных оценщиков после фильтра — `80`. У PTrue `N` может быть меньше из-за невалидных UE.
 
-1. Для `P(True)` используется отдельный микробатч `--p-true-batch-size`,
-   что снижает пик VRAM на этапе PromptCalculator.
-2. Загрузка BERTScore выполняется отложенно.
-3. После расчёта P(True) raw model удаляется и вызывается `torch.cuda.empty_cache()`.
+Полные UE в Parquet сохраняются и для исключённых примеров; `used_in_metrics=false` отмечает их исключение из UE-метрик, но **не из Accuracy/MeanQuality**. Если после фильтрации остаётся один класс, AUROC будет `N/A`. При пустой выборке UE-метрики не дают содержательной оценки; смотрите `N`, предупреждения и `N/A`/`nan`.
+
+Автоматическая фильтрация невалидных UE в runner реализована специально для PTrue. Для других оценщиков, включая частично отсутствующий attention, общей finite-маски нет: отдельные метрики могут вернуть `N/A` или `nan`. Поэтому `N` и `used_in_metrics` не гарантируют, что у каждого используемого примера есть конечное значение AttentionScore.
+
+#### Per-sample Parquet
+
+| Поле | Смысл |
+|---|---|
+| `model`, `dataset` | Имена из metadata генерации |
+| `estimator`, `ue_name` | Метка строки и нормализованное имя оценщика |
+| `p_true_source` | `final_answer`, `full_solution` либо `null` |
+| `sample_idx` | Индекс с нуля в списках JSON после selection/limit |
+| `ue_score` | Исходное значение UE, включая невалидные значения; при отсутствии оценки — `null` |
+| `is_finite` | Является ли UE конечным числом |
+| `used_in_metrics` | Включён ли пример маской runner в UE-метрики |
+
+`sample_idx` сопоставляется с исходным датасетом через `source_indices[sample_idx]`. Для пропущенных до расчёта оценщиков строк нет; для активных сохраняются записи всех примеров, включая исключённые.
+
+При повторной оценке того же JSON default `ue_scores.parquet` перезаписывается. Для сравнения настроек задавайте разные `--ue-scores-output`. При недоступном `pyarrow` или отсутствии строк экспорт пропускается с предупреждением; наличие таблицы не доказывает наличие Parquet.
+
+#### Память, логи и воспроизводимость
+
+Perplexity, MaxProb, AttentionScore и AnswerLength используют сохранённые файлы без повторного инференса LLM. Это не означает, что Python-окружение может не содержать `torch`, `transformers` и vendored lm-polygraph: они импортируются скриптом.
+
+PTrue требует загрузки модели в `evaluate.py`. Микробатч `1` уменьшает пик VRAM; при устойчивой работе его можно увеличить. Код в конце удаляет переменную `raw_model` и вызывает `empty_cache()`, но другие объекты контекста/whitebox ещё могут удерживать ссылки на модель. Полное освобождение её памяти гарантируется завершением процесса.
+
+`configure_reproducibility()` фиксирует Python/NumPy/Torch/CUDA seeds, включает deterministic algorithms и отключает TF32. Это не гарантирует побитового совпадения между разными backend, GPU и версиями библиотек. Bootstrap AUROC отдельно использует seed `0`, random baseline PRR — seed `42`.
+
+Таблица выводится в stdout или `--output`; служебные сообщения — в stderr. `evaluate.py` сам не создаёт отдельный `.log`: его удобно сохранить перенаправлением stderr. Файл прогресса обновляется best-effort; сама оценка завершает его сообщением на `95%`, финальные `100%` выставляет внешний runner.
 
 ---
 
 ## 10. Интерпретация метрик с примерами
 
-### 10.1 Accuracy (Точность)
+### 10.1 Качество ответа: exact match, math, BERTScore и F1
 
-**Что измеряет:** Доля примеров, где модель дала точно правильный ответ (exact string match после `strip()`).
+Начните с определения правильности. При `--quality-metric accuracy` строки `"42"` и `"42.0"` различаются. В режиме `math` они эквивалентны по численному значению. Поэтому одинаковые генерации могут иметь разные Accuracy, AUROC и PRR при смене метрики качества: меняется эталон для оценки UE.
 
-**Диапазон:** `[0.0, 1.0]`
+BERTScore измеряет близость текстовых представлений, F1 — пересечение токенов. Ни одна из этих оценок не проверяет правильность математического рассуждения. В проекте они применяются к извлечённому финальному ответу; AUROC/ECE используют результат их пороговой бинаризации. Фиксированные границы вроде «BERTScore выше 0.9 означает правильный ответ» не задаются кодом и не заменяют проверку на конкретном датасете.
 
-**Интерпретация:**
-- `1.0` — все ответы правильные.
-- `0.0` — ни одного правильного.
-- `0.73` — 73% ответов совпали с эталоном.
+### 10.2 Perplexity и MaximumSequenceProbability
 
-**Пример:**
-```
-Предсказание: "42"     Эталон: "42"     -> 1 (correct)
-Предсказание: "42.0"   Эталон: "42"     -> 0 (incorrect — exact match!)
-Предсказание: ""       Эталон: "42"     -> 0 (не извлечён ответ)
-```
+Для генерации из $T_i$ токенов код использует:
 
-> **Важно:** AccuracyMetric — это строгий exact match. Даже `"42.0"` vs `"42"` = incorrect. Для математических задач это может занижать реальную точность.
+$$u_i^{Perplexity}=-\frac{1}{T_i}\sum_{t=1}^{T_i}\log p(y_t\mid x,y_{<t}),$$
 
----
+$$u_i^{MSP}=-\sum_{t=1}^{T_i}\log p(y_t\mid x,y_{<t}).$$
 
-### 10.2 BERTScore (Mean Quality)
+Хотя первый класс называется `Perplexity`, он возвращает **среднюю отрицательную log-probability**, без экспоненты. Обычная перплексия равнялась бы $\exp(u_i^{Perplexity})$. `MaximumSequenceProbability` тоже возвращает не вероятность, а отрицательную log-probability всей последовательности.
 
-**Что измеряет:** Семантическое сходство предсказания и эталона на основе эмбеддингов BERT.
+Для `log_likelihoods = [-0.05, -0.02]` получаем Perplexity `0.035`, MSP `0.07`. Это низкая неожиданность сгенерированных токенов для модели, но не доказательство правильности ответа.
 
-**Диапазон:** `[0.0, 1.0]`
+MSP суммирует вклад токенов и потому зависит от длины сильнее, чем средняя Perplexity. В двухфазном режиме log-probabilities вычисляются отдельным teacher-forced Transformers-проходом по токенам из vLLM. Они не являются непосредственными scores decode-фазы vLLM.
 
-**Интерпретация:**
-- `1.0` — идеальное семантическое совпадение.
-- `> 0.9` — очень высокое сходство.
-- `0.5 – 0.7` — частичное совпадение.
-- `< 0.3` — ответы сильно различаются.
+### 10.3 AttentionScore и длина генерации
 
-**Пример:**
-```
-Предсказание: "42"                     Эталон: "42"     -> ~1.0
-Предсказание: "The answer is 42"       Эталон: "42"     -> ~0.7
-Предсказание: "I don't know"           Эталон: "42"     -> ~0.2
-```
+Для сохранённых диагоналей среднего слоя локальный оценщик вычисляет:
 
----
+$$u_i^{AttentionScore}=-\frac{1}{H}\sum_{h=1}^{H}\sum_{t=1}^{T_i}\log(a_{h,t,t}+10^{-12}).$$
 
-### 10.3 Perplexity (Оценщик неопределённости)
+Неконечные элементы диагонали отбрасываются внутри оценки головы; результаты голов усредняются с обработкой `NaN`. Если attention для примера отсутствует, его UE будет `NaN`. При полностью недоступном attention оценщик пропускается либо не даёт UE.
 
-**Что измеряет:** Средняя «удивлённость» модели собственным ответом.
+Для одной головы и диагонали `[0.9, 0.85, 0.95]` score примерно `0.319`; для `[0.1, 0.05, 0.2]` — `6.908`. Во втором случае диагональные веса меньше. Однако score сам по себе не измеряет правильность или «качество рассуждения».
 
-**Формула:**
-$$\text{Perplexity}_i = -\frac{1}{T_i} \sum_{t=1}^{T_i} \log p(y_t | y_{<t}, x)$$
+Сумма по токенам **не делится на длину**. Более длинная генерация может получить большую неопределённость просто из-за числа слагаемых. Поэтому рядом выводится `AnswerLength` и полезно сравнивать AUROC/PRR AttentionScore с этой базовой оценкой на одной и той же выборке.
 
-где $T_i$ — длина ответа, $y_t$ — t-й токен, $x$ — промпт.
+Отсутствующий `\boxed{}` часто связан с незавершённой генерацией. Если такие ответы одновременно длинные и неправильные, оценщик может хорошо отделять их от остальных, но плохо различать правильные и неправильные **завершённые** ответы. Для этого сравнивают оценки с фильтром пустых ответов и без него, отдельно указывая оставшийся `N`.
 
-**Диапазон:** `[0, +∞)` (обычно `[0, 30]`)
+### 10.4 PRR: насколько полезно отклонять сомнительные ответы
 
-**Интерпретация:**
-- **Низкая перплексия** (`0.1 – 1.0`) — модель уверена в своём ответе.
-- **Высокая перплексия** (`> 3.0`) — модель не уверена.
+PRR отвечает на практический вопрос: повысится ли среднее качество, если не принимать самые сомнительные ответы? После сортировки по возрастанию UE сохраняются сначала самые уверенные примеры, а затем добавляются менее уверенные. `PredictionRejectionArea()` усредняет качество по этим префиксам.
 
-**Пример:**
-```
-Ответ: "42"       log_probs: [-0.05, -0.02]         -> Perplexity = 0.035 (уверена)
-Ответ: "maybe 7"  log_probs: [-3.1, -2.8, -4.2]     -> Perplexity = 3.37  (не уверена)
-```
+Пусть качество пяти ответов равно `[1, 0, 1, 0, 1]`, а UE — `[0.5, 3.2, 0.8, 4.1, 0.3]`. Сортировка даёт качество `[1, 1, 1, 0, 0]`. После отклонения двух самых сомнительных ответов точность оставшихся равна `1.0`.
 
-> **Связь с калибровкой:** Если модель калибрована, высокая перплексия коррелирует с неправильными ответами, а низкая — с правильными.
+Среднее по пяти префиксам в этом примере:
 
----
+$$\mathrm{PRR}=\frac{1+1+1+3/4+3/5}{5}=0.87.$$
 
-### 10.4 AttentionScore (Оценщик неопределённости)
+Это oracle-порядок для данных бинарных меток, поэтому при невырожденной нормализации `PRR_norm=1`. Значение около `0` соответствует случайному ранжированию, отрицательное — ранжированию хуже случайного. Для непрерывного качества учитывается его MinMax-нормализация, а для постоянного качества oracle/random могут выродиться.
 
-**Что измеряет:** Насколько «сфокусировано» внимание модели при генерации. Основан на диагональных элементах attention-матрицы (self-attention).
+### 10.5 AUROC и bootstrap-интервал
 
-В текущем пайплайне в `.attn.npz` сохраняется не полная матрица attention, а только generated-token диагональ выбранного среднего слоя. Этого достаточно для вычисления AttentionScore, потому что формула использует только диагональные элементы.
+AUROC сравнивает пары правильных и неправильных ответов: как часто правильный ответ имеет меньшую UE? Совпадающие scores дают половину выигрыша.
 
-**Формула:**
-$$\text{AttentionScore}_i = -\frac{1}{H} \sum_{h=1}^{H} \sum_{t} \log\, a_{h,t,t}^{(\ell)}$$
+| Пример | Правильность | UE |
+|---|---|---|
+| A | 1 | 0.3 |
+| B | 0 | 2.8 |
+| C | 1 | 0.5 |
+| D | 0 | 0.4 |
 
-где $H$ — количество голов, $a_{h,t,t}^{(\ell)}$ — диагональный элемент attention для слоя $\ell$, головы $h$, позиции $t$.
+Из четырёх пар A–B, A–D, C–B, C–D три упорядочены правильно. AUROC равен `0.75`. Если UE примера D станет `3.0`, все пары будут упорядочены правильно и AUROC станет `1.0`.
 
-**Диапазон:** `[0, +∞)`
+`0.5` соответствует отсутствию различения в среднем, ниже `0.5` — обратной ориентации ранжирования. Это **не мера калибровки вероятностей**. На выборке только из правильных или только из неправильных ответов AUROC не определён.
 
-**Интерпретация:**
-- **Низкий AttentionScore** — внимание сфокусировано (модель уверена).
-- **Высокий AttentionScore** — внимание «размазано» (модель не уверена).
+`--auroc-bootstrap 2000` добавляет 95%-интервал, который показывает вариативность AUROC при повторной выборке примеров из текущего набора. Широкий интервал означает неточность оценки на имеющихся данных. Он не учитывает новые seeds генерации, другие модели или датасеты. Пересечение двух отдельных интервалов само по себе не является парным тестом различия оценщиков; такой тест текущий CLI не реализует.
 
-**Пример:**
-```
-Пример 1: диагональ attention ≈ [0.8, 0.9, 0.85]  -> log ≈ [-0.22, -0.11, -0.16]
-           AttentionScore ≈ 0.49 -> низкая неопределённость
+### 10.6 ECE: ошибка после нормализации уверенности
 
-Пример 2: диагональ attention ≈ [0.1, 0.05, 0.2]  -> log ≈ [-2.3, -3.0, -1.6]
-           AttentionScore ≈ 6.9  -> высокая неопределённость
-```
+Текущая реализация сначала переводит UE в confidence и MinMax-нормализует его **на используемой выборке**. Для непостоянной UE это эквивалентно:
 
-**Источник:** [Sriramanan et al., 2024 — Attention Score](https://openreview.net/forum?id=LYx4w3CAgy)
+$$c_i=\frac{\max_j u_j-u_i}{\max_j u_j-\min_j u_j}.$$
 
----
+После этого используются 20 равномерных бинов и считается:
 
-### 10.5 PRR (Prediction-Rejection Ratio)
+$$\mathrm{ECE}=\sum_{b=1}^{B}\frac{n_b}{N}\left|\bar a_b-\bar c_b\right|,$$
 
-**Что измеряет:** Насколько хорошо оценщик неопределённости может помочь **отклонить** неправильные ответы, чтобы повысить точность оставшихся.
+где $\bar a_b$ — средняя бинарная правильность, $\bar c_b$ — средняя нормализованная уверенность в бине. Для постоянных scores MinMaxScaler возвращает нули.
 
-**Алгоритм:**
-1. Сортирует примеры по оценке неопределённости (от наименее к наиболее неопределённым).
-2. Последовательно отклоняет наиболее неопределённые примеры (от 0% до 100%).
-3. Считает среднее качество **оставшихся** примеров при каждом уровне отклонения.
-4. PRR — площадь под этой кривой.
+Например, если в двух заполненных бинах находятся по 50% примеров, средние confidence равны `0.25` и `0.75`, а accuracy — `0.4` и `0.8`, вклад в ECE равен `0.5 × 0.15 + 0.5 × 0.05 = 0.10`.
 
-**Диапазон:** зависит от нормализации качества.
+Меньше ECE — меньше расхождение **для данного преобразования и данной выборки**. Полученные confidence не являются исходными вероятностями правильности модели. Даже PTrue здесь проходит MinMax-нормализацию, а не оценивается напрямую как вероятность `exp(-UE)`. При смене выборки или фильтрации могут измениться границы нормализации, поэтому переносить значения ECE между экспериментами без учёта этих настроек нельзя.
 
-**PRR_norm (нормализованный):**
-$$\text{PRR\_norm} = \frac{\text{PRR} - \text{PRR}_{random}}{\text{PRR}_{oracle} - \text{PRR}_{random}}$$
+### 10.7 Как сравнивать результаты
 
-**Диапазон PRR_norm:** `(-∞, 1.0]`
+Фиксируйте набор генераций, метрику качества, её порог, режим фильтрации и `N`. Затем сравнивайте UE-оценщики по AUROC/PRR, включая `AnswerLength`; ECE интерпретируйте с учётом его нормализации. Для `math` полезно просмотреть примеры изменившихся меток, поскольку парсер поддерживает лишь часть математических форматов.
 
-**Интерпретация:**
-- `PRR_norm = 1.0` — идеальный оценщик (отклоняет сначала все неправильные).
-- `PRR_norm = 0.0` — не лучше случайного отклонения.
-- `PRR_norm < 0` — хуже случайного (инвертированная калибровка).
-
-**Пример:**
-```
-5 примеров, точность = [1, 0, 1, 0, 1]
-Перплексия = [0.5, 3.2, 0.8, 4.1, 0.3]
-
-Сортировка по перплексии: [пример 4, 0, 2, 1, 3]  (UE: 0.3, 0.5, 0.8, 3.2, 4.1)
-Точность в порядке:       [  1,   1, 1, 0, 0 ]
-
-При отклонении 40% (2 самых неопределённых):
-  Оставшиеся: [пример 4, 0, 2] -> точность = [1, 1, 1] -> среднее = 1.0
-
-PRR_norm ≈ 0.8+ -> хороший оценщик, отклоняет неправильные первыми.
-```
-
----
-
-### 10.6 AUROC (Area Under ROC Curve)
-
-**Что измеряет:** Способность оценщика неопределённости различать правильные и неправильные ответы (задача бинарной классификации).
-
-**Формула:** Стандартный `roc_auc_score` из sklearn, где:
-- Положительный класс: `quality = 1` (правильный ответ).
-- Score: `-ue` (инвертированная неопределённость = уверенность).
-
-**Диапазон:** `[0.0, 1.0]`
-
-**Интерпретация:**
-- `AUROC = 1.0` — идеальное разделение (все правильные answers имеют низкую UE).
-- `AUROC = 0.5` — случайный оценщик (UE не коррелирует с качеством).
-- `AUROC < 0.5` — инвертированная калибровка (модель более «уверена» в неправильных ответах).
-
-**Пример:**
-```
-Пример   Accuracy   Perplexity
-  A         1         0.3     (правильно, уверена)
-  B         0         2.8     (неправильно, не уверена)
-  C         1         0.5     (правильно, уверена)
-  D         0         0.4     (неправильно, но уверена!)
-
-AUROC ≈ 0.75 — пример D портит идеальное разделение.
-Если бы D имела перплексию 3.0, AUROC ≈ 1.0.
-```
-
-> **Важно:** AUROC не вычисляется, если все ответы правильные или все неправильные (нужны оба класса).
-
----
-
-### 10.7 ECE (Expected Calibration Error)
-
-**Что измеряет:** Насколько хорошо **уверенность** моделей (оценщика) соответствует реальной вероятности правильного ответа.
-
-**Алгоритм:**
-1. Инвертирует неопределённость в «уверенность»: `confidence = -ue`.
-2. Нормализует confidence в `[0, 1]` с помощью MinMaxScaler.
-3. Разбивает на `n_bins=20` бинов по уровню уверенности.
-4. Для каждого бина считает:
-   - Средняя уверенность в бине: $\bar{c}_b$
-   - Реальная доля правильных ответов в бине: $\bar{a}_b$
-5. ECE = взвешенная сумма разностей:
-$$\text{ECE} = \sum_{b=1}^{B} \frac{n_b}{N} \cdot |\bar{a}_b - \bar{c}_b|$$
-
-**Диапазон:** `[0.0, 1.0]`
-
-**Интерпретация:**
-- `ECE = 0.0` — **идеальная калибровка**: когда модель уверена на 80%, она правильна в 80% случаев.
-- `ECE < 0.05` — отличная калибровка.
-- `ECE = 0.05 – 0.15` — умеренная калибровка.
-- `ECE > 0.15` — плохая калибровка; уверенность систематически не соответствует точности.
-
-**Пример по бинам:**
-
-```
-Бин уверенности    Ср. уверенность    Реальная accuracy    |Разница|    Доля
-  [0.0, 0.2)           0.12               0.05              0.07       20%
-  [0.2, 0.4)           0.31               0.28              0.03       15%
-  [0.4, 0.6)           0.52               0.50              0.02       25%
-  [0.6, 0.8)           0.71               0.73              0.02       20%
-  [0.8, 1.0]           0.91               0.95              0.04       20%
-
-ECE = 0.20×0.07 + 0.15×0.03 + 0.25×0.02 + 0.20×0.02 + 0.20×0.04
-    = 0.014 + 0.0045 + 0.005 + 0.004 + 0.008
-    = 0.0355
-```
-
-В этом примере ECE = 0.036 — отличная калибровка.
-
-**Три варианта ECE в проекте:**
-
-| ECE-вариант | Оценщик UE | Модуль | Когда доступен |
-|---|---|---|---|
-| ECE (Perplexity/MaxProb) | Perplexity, MaxProb | `src/metrics/ece_perplexity.py` | Всегда |
-| ECE (PTrue) | PTrue | `src/metrics/ece_p_true.py` | Если в `evaluate.py` задан `--model` или `--model-config` |
-| ECE (AttentionScore) | AttentionScore | `src/metrics/ece_attention.py` | При наличии `.attn.npz` рядом с `--generations` |
+Фильтр пустых ответов меняет исследуемый вопрос: без него оценивается весь поток генераций, с ним — способность различать качество среди ответов с извлечённым финальным результатом. Оба среза могут быть полезны, если явно указывать их состав. Наличие высоких AUROC/PRR само по себе не доказывает, что оценщик использует информацию сложнее длины.
 
 ---
 
 ## 11. Как добавить / убрать метрику
 
-### Добавить новую метрику
+### Добавление модуля
 
-1. Создать файл `src/metrics/<имя>.py`.
-2. Определить класс, наследующий `MetricModule`:
+Создайте файл `src/metrics/mean_uncertainty.py` с классом-наследником `MetricModule`. Например, ниже приведён полностью определённый диагностический модуль, возвращающий среднюю конечную UE текущей строки:
 
 ```python
-"""Пример: новая метрика Semantic Entropy."""
-import src.polygraph_setup
-
 from typing import Dict, List, Optional
+
+import numpy as np
+
 from .base import MetricContext, MetricModule
 
-class SemanticEntropyMetric(MetricModule):
+
+class MeanUncertaintyMetric(MetricModule):
     @property
     def name(self) -> str:
-        return "semantic_entropy"
+        return "mean_uncertainty"
 
     @property
     def columns(self) -> List[str]:
-        return ["ECE_SemEntropy"]
-
-    @property
-    def order(self) -> int:
-        return 20  # после QualityMetric (order=0)
-
-    def add_cli_args(self, parser) -> None:
-        parser.add_argument("--num-samples", type=int, default=1,
-                            help="Samples for Semantic Entropy (>1 enables).")
-        parser.add_argument("--no-semantic-entropy", dest="semantic_entropy",
-                            action="store_false")
+        return ["MeanUE"]
 
     def compute(self, ctx: MetricContext) -> Dict[str, Optional[float]]:
-        if not getattr(ctx.args, "semantic_entropy", True):
-            return {"ECE_SemEntropy": None}
-        # ... реализация ...
-        return {"ECE_SemEntropy": value}
+        if ctx.uncertainty is None:
+            return {"MeanUE": None}
+        values = np.asarray(ctx.uncertainty, dtype=np.float64)
+        values = values[np.isfinite(values)]
+        return {"MeanUE": float(values.mean()) if values.size else None}
 ```
 
-3. **Всё.** Модуль будет обнаружен автоматически, а его столбцы появятся в таблице, если runner вызывает этот модуль. `add_cli_args()` — только хук: текущий `evaluate.py` его не регистрирует, поэтому новые пользовательские флаги нужно отдельно подключить в `parse_args()`/runner.
+Его `order` унаследован от `MetricModule` и равен `20`. Новый процесс обнаружит модуль автоматически. Средняя UE помогает диагностировать масштаб конкретного оценщика, но напрямую сравнивать её между разными оценщиками нельзя.
 
-### Убрать метрику
+Возвращаемые ключи должны соответствовать смыслу `columns`; таблица текущего runner фактически строится по ключам словарей `compute()`. Если нужны пользовательские флаги, их необходимо добавить в `evaluate.parse_args()` и передать в создаваемый им `fake_args`: одного `add_cli_args()` внутри плагина недостаточно.
 
-- **Удалить** файл: `rm src/metrics/ece_attention.py`
-- **Или переименовать** с `_` префиксом: `mv src/metrics/ece_attention.py src/metrics/_ece_attention.py`
+`QualityMetric` с `order=0` готовит общий контекст. Остальные модули читают его копию после расчёта активного UE и применения масок. Если новая метрика должна использовать тот же отфильтрованный набор, берите `ctx.uncertainty`, `ctx.quality_scores` и `ctx.binary_quality`: `preds`, `golds`, `stats` и другие поля runner общей маской не сокращает.
 
-### Важные правила
+### Отключение модуля
 
-| Правило | Описание |
-|---|---|
-| **order=0** | Зарезервирован для `QualityMetric` — заполняет базовый контекст. Не используйте для других метрик. |
-| **Ключи `compute()`** | Должны совпадать с `columns`. |
-| **CLI-доступ** | Через `ctx.args` (argparse.Namespace). |
-| **Stats-доступ** | Через `ctx.stats` (lm-polygraph dict). |
-| **None** | Если метрика не может быть вычислена — возвращайте `None` (отобразится как "N/A"). |
+Переместите файл за пределы `src/metrics/` или измените отбор модулей/метрик в коде. **Добавление `_` к имени файла не отключает его**: текущий `discover_metrics()` не проверяет этот префикс. После изменения набора плагинов запускайте новый процесс, поскольку реестр кэшируется.
+
+Если расчёт неприменим, возвращайте `None` под ожидаемым ключом. Это даёт `N/A` в таблице и сохраняет различие между отсутствующей оценкой и числом `0`.
 
 ---
 
 ## 12. Полный пример запуска и разбор выходных данных
 
-### Минимальный запуск (только Perplexity + MaxProb + AttentionScore):
+Команды запускаются из корня репозитория в окружении с зависимостями проекта и инициализированным `lm-polygraph`. Генерация требует доступной модели и подходящих вычислительных ресурсов.
+
+### 12.1 Генерация небольшой выборки
 
 ```bash
-# Шаг 1: генерация
 python generate.py \
   --dataset gsm8k \
   --model-config qwen2_5_math_1_5b \
+  --prompt-config qwen_math \
+  --generation-backend transformers \
+  --batch-size 4 \
   --limit 100 \
-  --output results/gsm8k_1_5b.json
-
-# Шаг 2: оценка
-python evaluate.py \
-  --generations results/gsm8k_1_5b.json \
-  --output results/gsm8k_1_5b_metrics.md
+  --seed 42 \
+  --output results/gsm8k_1_5b_demo/generations.json
 ```
 
-### Запуск с P_true (требует загрузки модели в `evaluate.py`):
+Здесь backend выбран явно. Для двухфазного режима замените `transformers` на `vllm` при установленном vLLM. В обоих случаях генерация пытается сохранить attention, поэтому соответствующая строка оценки появится только при успешном сборе.
+
+### 12.2 Повторная оценка без загрузки LLM
+
+Сначала сохраните результат с исходным определением правильности и всеми ответами:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 python generate.py \
-  --dataset gsm8k \
-  --model-config qwen2_5_math_1_5b \
-  --output results/gsm8k_1_5b.json
-
 python evaluate.py \
-  --generations results/gsm8k_1_5b.json \
-  --quality-metric bertscore \
+  --generations results/gsm8k_1_5b_demo/generations.json \
+  --quality-metric accuracy \
+  --output results/gsm8k_1_5b_demo/metrics_exact_all.md \
+  --ue-scores-output results/gsm8k_1_5b_demo/ue_exact_all.parquet
+```
+
+Затем оцените тот же набор с математической эквивалентностью, фильтром пустых финальных ответов и интервалом AUROC:
+
+```bash
+python evaluate.py \
+  --generations results/gsm8k_1_5b_demo/generations.json \
+  --quality-metric math \
+  --exclude-empty-answers \
+  --auroc-bootstrap 2000 \
+  --output results/gsm8k_1_5b_demo/metrics_math_answered.md \
+  --ue-scores-output results/gsm8k_1_5b_demo/ue_math_answered.parquet
+```
+
+Второй запуск меняет сразу определение правильности и состав UE-выборки. Чтобы отделить эти эффекты, дополнительно запустите `--quality-metric math` без фильтра либо `--quality-metric accuracy` с фильтром, сохраняя каждый вариант в отдельные файлы. Новый инференс для этого не нужен.
+
+### 12.3 Оба варианта PTrue
+
+```bash
+python evaluate.py \
+  --generations results/gsm8k_1_5b_demo/generations.json \
   --model-config qwen2_5_math_1_5b \
+  --quality-metric math \
+  --exclude-empty-answers \
+  --auroc-bootstrap 2000 \
   --p-true-source both \
   --p-true-batch-size 1 \
-  --output results/gsm8k_1_5b_metrics.md
+  --output results/gsm8k_1_5b_demo/metrics_math_ptrue.md \
+  --ue-scores-output results/gsm8k_1_5b_demo/ue_math_ptrue.parquet \
+  2> results/gsm8k_1_5b_demo/evaluate_ptrue.log
 ```
 
-### Batch-запуск всех моделей и датасетов:
+Model config должен описывать модель, использованную при генерации, включая квантизацию. В этом запуске LLM загружается повторно, поскольку PTrue выполняет новые запросы к модели.
+
+### 12.4 Как читать таблицу
+
+При включённом bootstrap и наличии двух классов хотя бы у одного оценщика таблица содержит:
+
+| Колонка | Значение |
+|---|---|
+| `Model`, `Dataset` | Имена из metadata генерации |
+| `QualityMetric` | Выбранное определение качества |
+| `N` | Число примеров после масок UE конкретной строки |
+| `Estimator` | Например, `Perplexity`, `AttentionScore (layer=0)`, `PTrue(final_answer)`, `AnswerLength` |
+| `Accuracy`, `MeanQuality` | Качество по всем исходным примерам; не пересчитывается после фильтра |
+| `AUROC`, `AUROC_low`, `AUROC_high` | Ранжирование правильных/неправильных и опциональные границы интервала |
+| `ECE` | Ошибка для MinMax-нормализованной уверенности; у AnswerLength — `N/A` |
+| `PRR`, `PRR_norm` | Полезность отклонения сомнительных ответов |
+
+`N/A` означает отсутствие результата (`None`), а `nan` — полученное нечисловое значение. Если `N` у PTrue меньше, чем у остальных оценщиков, сравнение относится к разным подвыборкам; точный состав восстанавливается по Parquet.
+
+### 12.5 Пакетные и специализированные runner-скрипты
 
 ```bash
-bash scripts/run_all.sh
-bash scripts/run_all.sh --limit 100           # лимит примеров
-bash scripts/run_all.sh --skip-existing       # пропустить готовые JSON
-bash scripts/run_all.sh --generation-backend transformers
-bash scripts/run_all.sh --p-true-batch-size 4
+bash scripts/run_all.sh --limit 100 --skip-existing
+bash scripts/run_all.sh --generation-backend transformers --p-true-batch-size 1
 ```
 
-### Пример выходной таблицы:
+`run_all.sh` обходит только раскомментированные элементы массивов `MODELS` и `DATASETS`, а не все YAML-конфиги. Он задаёт `HF_HOME=/workspace/.cache/huggingface`, что нужно учитывать вне devcontainer. `--skip-existing` пропускает генерацию существующего JSON, но оценка запускается снова. Wrapper передаёт `--quality-metric f1` и `--model-config`, поэтому включает PTrue с финальным ответом. Новые `--quality-metric math`, `--exclude-empty-answers` и `--auroc-bootstrap` этот wrapper не принимает; для них вызывайте `evaluate.py` напрямую.
 
-```
-| Model                            | Dataset | QualityMetric | N   | Estimator                  | Accuracy | MeanQuality | AUROC  | ECE    | PRR    | PRR_norm |
-| -------------------------------- | ------- | ------------- | --- | -------------------------- | -------- | ----------- | ------ | ------ | ------ | -------- |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | bertscore     | 200 | Perplexity                 | 0.7300   | 0.8120      | 0.8410 | 0.0920 | 0.8120 | 0.6230   |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | bertscore     | 200 | MaximumSequenceProbability | 0.7300   | 0.8120      | 0.8350 | 0.0850 | 0.7980 | 0.5870   |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | bertscore     | 200 | AttentionScore (layer=0)   | 0.7300   | 0.8120      | 0.7500 | 0.1100 | 0.7000 | 0.4200   |
-| Qwen/Qwen2.5-Math-1.5B-Instruct | gsm8k   | bertscore     | 200 | PTrue(final_answer)        | 0.7300   | 0.8120      | 0.8550 | 0.0770 | 0.8310 | 0.6510   |
-```
-
-### Интерпретация результатов:
-
-- **Accuracy = 0.73** — модель правильно ответила на 73% задач GSM8K.
-- **MeanQuality = 0.8120** — средний BERTScore (0.81 — высокое семантическое сходство).
-- **PRR_norm = 0.623** — оценщик Perplexity значительно лучше случайного в задаче отклонения неправильных ответов (62.3% от oracle).
-- **AUROC = 0.841** — хорошее разделение правильных/неправильных по уверенности.
-- **ECE = 0.092** — умеренная калибровка; уверенность (Perplexity) немного систематически отклоняется от реальной точности.
-
-### Сравнительная таблица: что хорошо, что плохо
-
-| Метрика | Отлично | Хорошо | Умеренно | Плохо |
-|---|---|---|---|---|
-| Accuracy | > 0.90 | 0.70 – 0.90 | 0.50 – 0.70 | < 0.50 |
-| PRR_norm | > 0.80 | 0.50 – 0.80 | 0.20 – 0.50 | < 0.20 |
-| AUROC | > 0.90 | 0.75 – 0.90 | 0.60 – 0.75 | < 0.60 |
-| ECE | < 0.03 | 0.03 – 0.08 | 0.08 – 0.15 | > 0.15 |
+Для Gemma 4 есть отдельные `scripts/run_gemma4_gsm8k.sh` и `scripts/run_gemma4_all.py`. Они сохраняют дополнительные сведения о среде и ходе эксперимента. Сверяйте их жёстко заданные параметры с нужным протоколом: наличие нового режима в `evaluate.py` не включает его в runner автоматически.
 
 ---
 
 ## Приложение: Диаграмма потока данных
 
-```
-┌────────────────┐    ┌──────────────┐    ┌────────────────┐
-│  YAML Configs  │───>│  parse_args  │───>│  Resolved      │
-│  (dataset,     │    │  + CLI args  │    │  Parameters    │
-│  model, prompt)│    │  + metric    │    └───────┬────────┘
-│                │    │    flags     │            │
-└────────────────┘    └──────────────┘            │
-                                                  ▼
-                                    ┌──────────────────────┐
-                                    │  Load Model +        │
-                                    │  Tokenizer           │
-                                    │  (HuggingFace)       │
-                                    └──────────┬───────────┘
-                                               │
-                        ┌──────────────────────┼──────────────────┐
-                        ▼                      ▼                  │
-              ┌──────────────┐     ┌────────────────┐             │
-              │src/          │     │src/            │             │
-              │generation.py │     │generation.py   │             │
-              │generate_     │     │_attach_attn_   │             │
-              │batch()       │     │maps()          │             │
-              └──────┬───────┘     └───────┬────────┘             │
-                     │                     │                      │
-                     ▼                     ▼                      │
-              ┌─────────────┐    ┌──────────────┐                 │
-              │src/         │    │  Attention   │                 │
-              │answer_utils │    │  Maps        │                 │
-              │boxed_       │    └──────┬───────┘                 │
-              │content()    │           │                         │
-              └──────┬──────┘           │                         │
-                     │                  │                         │
-                     ▼                  ▼                         │
-              ┌───────────────────────────────┐                   │
-              │  del model + empty_cache()    │                   │
-              └───────────────┬───────────────┘                   │
-                              │                                   │
-                              ▼                                   │
-              ┌───────────────────────────────┐                   │
-              │       MetricContext           │ ◄─────────────────┘
-              │  (preds, golds, log_probs,    │
-              │   extra_stats, args)          │
-              └───────────────┬───────────────┘
-                              │
-                ┌─────────────┼─────────────────────┐
-                │             │                     │
-                ▼             ▼                     ▼
-       ┌──────────────┐ ┌──────────┐     ┌──────────────────┐
-       │ QualityMetric│ │ PRR,     │     │ ECEAttention-    │
-       │ (order=0)    │ │ AUROC,   │ ... │ Metric           │
-       │ accuracy.py  │ │ ECEPerp  │     │ ece_attention.py │
-       └──────┬───────┘ └────┬─────┘     └─────────┬────────┘
-              │              │                     │
-              │  ctx.quality_scores                │
-              │  ctx.uncertainty                   │
-              │  ctx.binary_quality                │
-              └──────────────┼─────────────────────┘
-                             │
-                             ▼
-                    ┌─────────────────┐
-                    │src/formatting.py│
-                    │render_markdown  │
-                    │  / latex()      │
-                    └───────┬─────────┘
-                            │
-                            ▼
-                    ┌───────────────┐
-                    │  Output Table │
-                    │  (MD / LaTeX) │
-                    └───────────────┘
+```mermaid
+flowchart TD
+    cfg["YAML + CLI + источник датасета"] --> select["Загрузка split → selection → limit"]
+    select --> prompts["Task prompts + golds + source_indices"]
+    prompts --> chat["Chat template + prompt token IDs"]
+    chat --> backend{"Backend генерации"}
+    backend -->|vllm| decode["vLLM decode → text + token IDs"]
+    decode --> score["Transformers teacher-forced log-probs + attention"]
+    backend -->|transformers| tf["Transformers decode + scoring/attention"]
+    score --> saved["generations.json + sparse .attn.npz"]
+    tf --> saved
+    saved --> quality["QualityMetric: качество всех примеров"]
+    saved --> ue["Perplexity / MSP / AttentionScore / AnswerLength"]
+    saved --> ptrue["PTrue: отдельная загрузка LLM, final/full"]
+    quality --> masks["Маски: finite PTrue + опционально непустой preds"]
+    ue --> masks
+    ptrue --> masks
+    masks --> metrics["PRR + AUROC/интервал + подходящий ECE"]
+    quality --> table["Таблица: качество всех + UE-метрики выбранных"]
+    metrics --> table
+    masks --> parquet["Per-sample UE + is_finite + used_in_metrics"]
 ```
