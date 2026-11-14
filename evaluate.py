@@ -339,7 +339,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--auroc-bootstrap", type=int, default=0,
                    help="Число бутстрэп-выборок для 95%%-интервала AUROC (0 — не считать).")
     p.add_argument("--auroc-threshold", type=float, default=0.5,
-                   help="Порог бинаризации BERTScore для AUROC.")
+                   help="Порог бинаризации BERTScore-F1 и token F1 для AUROC/ECE.")
     p.add_argument("--bertscore-lang", default="en",
                    help="Язык для BERTScore (например, 'en', 'ru').")
 
@@ -500,7 +500,7 @@ def main() -> None:
 
     bert_scorer = None
     if args.quality_metric == "bertscore":
-        from lm_polygraph.generation_metrics.bert_score import BertScoreMetric
+        from src.bert_score_compat import BertScoreMetric
 
         t_bert = time.perf_counter()
         print("[LOAD] Загрузка BERTScore...", file=sys.stderr)

@@ -12,7 +12,8 @@ class AttentionScore:
     Принимает исходные полные attention-тензоры и компактные тензоры только
     с диагоналями, которые сохраняет src.generation. Формула неопределённости
     использует только диагональ attention, поэтому компактный формат не хранит
-    O(seq_len^2) матрицы.
+    O(seq_len^2) матрицы. Логарифмы усредняются по токенам каждой головы,
+    затем по головам: длина ответа не умножает оценку неопределённости.
     """
 
     def __init__(self, layer: Optional[int] = None, gen_only: bool = False):
@@ -130,4 +131,4 @@ def _score_diag(diag_vals: np.ndarray) -> float:
     vals = vals[np.isfinite(vals)]
     if vals.size == 0:
         return np.nan
-    return float(np.sum(np.log(vals + 1e-12)))
+    return float(np.mean(np.log(vals + 1e-12)))

@@ -55,8 +55,8 @@ class QualityMetric(MetricModule):
         s = cls._normalize_text(text)
         if not s:
             return []
-        # Keep words, numbers and standalone symbols as separate tokens.
-        return re.findall(r"\d+\.\d+|\d+|[a-z]+|[^\w\s]", s)
+        # Unicode letters include Cyrillic; retain separate numbers and math symbols.
+        return re.findall(r"\d+\.\d+|\d+|[^\W\d_]+|[^\w\s]", s)
 
     @classmethod
     def _f1_one(cls, pred: Any, gold: Any) -> float:
