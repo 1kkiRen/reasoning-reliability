@@ -161,7 +161,7 @@ python evaluate.py \
 Начиная с интеграционного компонента 1.0.30, `generate.py` сохраняет выбранные задачи до загрузки токенизатора и модели. Для `--output results/run/generations.json` создаются `generations.inputs.json` (исходные строки, эталоны, промпты и индексы) и `generations.inputs.md` (читаемые вопросы и ответы). В снимок попадает выборка после `selection` и `--limit`, в порядке итоговых генераций; промпты записываются до chat template. Поэтому снимок может существовать даже при последующей ошибке загрузки модели. Сам `package/` остаётся локальным и не включается в Git.
 
 Интеграционный компонент 1.0.31 использует тот же расчётный код с PR №15:
-`math`, фильтр пустых ответов, `AnswerLength` и bootstrap AUROC. В интерфейсе
+`math`, фильтр пустых ответов, `AnswerLength` и bootstrap AUROC. Пересборка 1.0.31 также включает нормализацию AttentionScore по токенам, BERTScore-F1 и Unicode-токенизацию F1. В интерфейсе
 платформы можно выбрать `quality_metric=math`; по умолчанию используются
 `quality_metric=accuracy`, `exclude_empty_answers=false`, `auroc_bootstrap=0`. Фильтр влияет только на UE-метрики;
 `Accuracy` и `MeanQuality` сохраняют полную выборку. Положительное число
@@ -173,7 +173,7 @@ python evaluate.py \
 Локальный образ: `reasoning-reliability:v1.0.31-vllm`; архив:
 `package/docker/reasoning-reliability-image-v1.0.31.tar` с контрольными суммами
 `.sha256` и `.sha512`. Ревизия общего кода —
-`ad7d88be0726c4e9f2b8baae5f9b2b88a26a8555`; файл
+`bf1b34d744339e6b32bbd85e701b831c647410ce` (исправления метрик); файл
 `package/source-manifest.json` содержит SHA-256 исходников после нормализации
 CRLF в LF. SDK и зависимости унаследованы от 1.0.30. Сборка и проверки локального
 образа выполняются отдельно от импорта пакета и запуска полной модели на GPU стенда.
