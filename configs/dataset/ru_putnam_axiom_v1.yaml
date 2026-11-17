@@ -1,6 +1,5 @@
 name: ru_putnam_axiom_v1
-load_from_disk: true
-disk_path: data/translated/ru_putnam_axiom_v1
+hf_path: ikkiren/reasoning-reliability-ru-putnam-axiom-v1
 split: full_eval
 question_col: problem
 solution_col: solution
