@@ -36,7 +36,7 @@ git -C lm-polygraph apply ../patches/lm-polygraph-optional-dependencies.patch
 
 Для работы в VS Code предусмотрен [Dev Container](.devcontainer/devcontainer.json): откройте репозиторий и выберите **Reopen in Container**. Он устанавливает зависимости проекта и `lm-polygraph`.
 
-Для отдельного Python-окружения зависимости GPU-инференса перечислены в [requirements-gpu.txt](requirements-gpu.txt). Для генерации нужно совместимое окружение PyTorch, CUDA и выбранного backend; дополнительные зависимости зависят от используемых метрик. Настройка и примеры команд приведены в [документации](docs/run_and_eval_explanation.md).
+Для запуска вне контейнера см. [подготовку Python-окружения](docs/run_and_eval_explanation.md#подготовка-окружения). Версии PyTorch, Transformers, vLLM и CUDA Toolkit для GPU-инференса зафиксированы в [requirements-gpu.txt](requirements-gpu.txt).
 
 Доступные параметры точек входа:
 
